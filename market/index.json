@@ -1,0 +1,15 @@
+{
+    "schema":  1,
+    "plugins":  [
+                    {
+                        "id":  "unique-lines",
+                        "name":  "文本去重",
+                        "version":  "1.0.1",
+                        "api":  1,
+                        "published":  "2026-12-28",
+                        "description":  "逐行去除重复内容，保留首次出现的顺序。",
+                        "changes":  "兼容混用回车和换行的文本，保留首次出现的顺序。",
+                        "sha256":  "63f2a8e8e219db728355387ca2340507ca92bbb4e81f5ceb3029cd04c9379452"
+                    }
+                ]
+}

@@ -150,8 +150,10 @@ pub(super) struct Field {
 
 pub(super) enum Kind {
     Search,
+    ToolSearch,
     Note,
     Counter,
+    Plugin,
     Ocr,
     Preview,
 }
@@ -285,13 +287,15 @@ impl Field {
         focus: &FocusHandle,
         cx: &mut Context<T>,
     ) -> Div {
-        let search = matches!(kind, Kind::Search);
+        let search = matches!(kind, Kind::Search | Kind::ToolSearch);
         let preview = matches!(kind, Kind::Preview);
         let active = active && !preview && self.editing();
         let (id, label, hint) = match kind {
+            Kind::ToolSearch => ("tool-search", "搜索工具", "搜索名称、功能或插件 ID"),
             Kind::Search => ("search", "搜索", "搜索内容"),
             Kind::Preview => ("clip-text", "剪贴板文字预览", ""),
             Kind::Counter => ("count-body", "统计文本", "在这里输入或粘贴文本…"),
+            Kind::Plugin => ("plugin-input", "插件输入", "输入或粘贴要处理的文本…"),
             Kind::Note => ("note-body", "便签正文", "写点什么…"),
             Kind::Ocr => ("ocr-body", "识别结果", "输入或粘贴文字…"),
         };

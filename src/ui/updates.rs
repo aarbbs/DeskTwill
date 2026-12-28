@@ -1,4 +1,4 @@
-//! Only stable releases from the project repository, never plug-in payloads.
+//! Host releases and independent market files use separate endpoints and limits.
 //! A release must include DeskTwill.exe and GitHub's SHA-256 asset digest.
 use anyhow::{Context as _, Result, ensure};
 use semver::Version;
@@ -37,8 +37,31 @@ impl State {
         .into()
     }
 }
+
 fn fetch(suffix: &str, limit: u64, accept: &str) -> Result<Vec<u8>> {
-    ensure!(!super::desktop::isolated());
+    request(&format!("{API}{suffix}"), limit, accept, true)
+}
+
+pub(super) fn market_file(file: &str, limit: usize) -> Result<Vec<u8>> {
+    request(
+        &format!("https://raw.githubusercontent.com/aarbbs/DeskTwill/main/market/{file}"),
+        limit as u64,
+        "Accept: application/octet-stream",
+        false,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    // Only the opt-in integration test thread can contact the public catalog.
+    pub(super) static LIVE_MARKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn request(url: &str, limit: u64, accept: &str, release: bool) -> Result<Vec<u8>> {
+    let allowed = !super::desktop::isolated();
+    #[cfg(test)]
+    let allowed = allowed || (!release && LIVE_MARKET.get());
+    ensure!(allowed);
     let bin = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("Windows")?)
         .join("System32")
         .join("curl.exe");
@@ -49,7 +72,11 @@ fn fetch(suffix: &str, limit: u64, accept: &str) -> Result<Vec<u8>> {
             "-q",
             "--fail",
             "--silent",
-            "--location",
+            if release {
+                "--location"
+            } else {
+                "--no-location"
+            },
             "--proto",
             "=https",
             "--proto-redir",
@@ -57,14 +84,14 @@ fn fetch(suffix: &str, limit: u64, accept: &str) -> Result<Vec<u8>> {
             "--connect-timeout",
             "10",
             "--max-time",
-            "120",
+            if release { "120" } else { "25" },
             "--max-filesize",
             &limit.to_string(),
             "-H",
             accept,
             "-A",
             "DeskTwill-Updater",
-            &format!("{API}{suffix}"),
+            url,
         ])
         .output()?;
     ensure!(
@@ -113,6 +140,7 @@ fn parse(bytes: &[u8]) -> Result<Option<Release>> {
         digest: digest.into(),
     }))
 }
+
 pub(super) fn check() -> Result<Option<Release>> {
     parse(&fetch(
         "?per_page=30",
@@ -120,7 +148,7 @@ pub(super) fn check() -> Result<Option<Release>> {
         "Accept: application/vnd.github+json",
     )?)
 }
-fn digest(bytes: &[u8]) -> Result<String> {
+pub(super) fn digest(bytes: &[u8]) -> Result<String> {
     let mut hash = [0; 32];
     ensure!(
         unsafe {

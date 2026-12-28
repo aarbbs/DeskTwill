@@ -195,6 +195,7 @@ impl Overlay {
                 .text_color(rgb(p.text))
                 .cursor_default()
                 .occlude()
+                .on_mouse_move(cx.listener(Self::motion))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .when(width >= 370. || !warning, |s| {

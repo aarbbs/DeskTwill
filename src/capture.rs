@@ -994,6 +994,7 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "shows a layered window at fixed test coordinates"]
     fn real_affinity_on_own_layered_window() {
         unsafe {
             let hwnd = CreateWindowExW(

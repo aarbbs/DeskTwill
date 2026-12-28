@@ -184,6 +184,7 @@ fn on_backdrop(content: &Bitmap, dx: usize) -> Bitmap {
 }
 
 #[test]
+#[ignore = "overlaps two windows at fixed test coordinates"]
 fn foreground_composition_and_cutouts_preserve_only_visible_masks() {
     // Use the system's actual order, but inspect only the two test HWNDs.
     unsafe extern "system" fn pair(hwnd: HWND, data: LPARAM) -> i32 {

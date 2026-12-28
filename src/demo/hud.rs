@@ -145,6 +145,7 @@ impl Hud {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "shows a native overlay at fixed test coordinates"]
     fn actual_window_is_excluded_passthrough_and_released() {
         let mut h = Hud::default();
         let mut layer = Layer::empty(Rect::new(15, 16, 55, 45));

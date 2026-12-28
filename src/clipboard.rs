@@ -81,6 +81,13 @@ fn decode_png(data: &[u8]) -> Option<Clip> {
 #[cfg(test)]
 pub(crate) static COPIED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+pub fn replay(owner: windows_sys::Win32::Foundation::HWND, clip: Clip) -> Result<()> {
+    #[cfg(test)]
+    return copy(owner, clip);
+    #[cfg(not(test))]
+    crate::output::replay(owner, &clip)
+}
+
 pub fn copy(owner: windows_sys::Win32::Foundation::HWND, clip: Clip) -> Result<()> {
     match clip {
         Clip::Text(text) => {
@@ -240,7 +247,7 @@ mod listener {
                 thread::sleep(Duration::from_millis(15));
             }
             let open = Open;
-            if sequence != GetClipboardSequenceNumber() {
+            if sequence != GetClipboardSequenceNumber() || crate::output::is_replay(sequence) {
                 return None;
             }
             let available = |format| IsClipboardFormatAvailable(format) != 0;

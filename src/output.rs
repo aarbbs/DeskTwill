@@ -75,7 +75,7 @@ fn allocate(data: &[u8]) -> Result<Block> {
 
 pub fn copy(owner: HWND, image: &Bitmap) -> Result<()> {
     let block = prepare_clipboard(image)?;
-    publish_block(owner, block, CF_DIB as u32)
+    publish_block(owner, block, CF_DIB as u32, false)
 }
 
 pub fn unicode_bytes(text: &str) -> Vec<u8> {
@@ -93,9 +93,30 @@ pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
         owner,
         block,
         windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32,
+        false,
     )
 }
-fn publish_block(owner: HWND, block: Block, format: u32) -> Result<()> {
+
+// Publish the sequence before CloseClipboard releases the listener. Never
+// suppress the next arbitrary change or mark other apps' clipboard history.
+static REPLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(not(test))]
+pub fn replay(owner: HWND, clip: &crate::store::Clip) -> Result<()> {
+    use crate::store::Clip;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let (block, format) = match clip {
+        Clip::Text(text) => (allocate(&unicode_bytes(text))?, CF_UNICODETEXT),
+        Clip::Image(image) => (prepare_clipboard(image)?, CF_DIB),
+    };
+    publish_block(owner, block, format as u32, true)
+}
+
+pub fn is_replay(sequence: u32) -> bool {
+    sequence != 0 && REPLAY.load(std::sync::atomic::Ordering::Acquire) == sequence
+}
+
+fn publish_block(owner: HWND, block: Block, format: u32, replay: bool) -> Result<()> {
     unsafe {
         for attempt in 0..6 {
             if OpenClipboard(owner) != 0 {
@@ -106,6 +127,12 @@ fn publish_block(owner: HWND, block: Block, format: u32) -> Result<()> {
                     "无法写入剪贴板"
                 );
                 std::mem::forget(block); // The system now owns the movable allocation.
+                if replay {
+                    REPLAY.store(
+                        GetClipboardSequenceNumber(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
                 return Ok(());
             }
             if attempt < 5 {
@@ -195,6 +222,17 @@ pub fn save_png(path: &Path, mut image: Bitmap) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_only_suppresses_its_own_notification() {
+        use std::sync::atomic::Ordering;
+        REPLAY.store(56, Ordering::Release);
+        assert!(!is_replay(55));
+        assert!(is_replay(56));
+        assert!(!is_replay(57));
+        REPLAY.store(0, Ordering::Release);
+        assert!(!is_replay(0));
+    }
 
     #[test]
     fn unicode_clipboard_round_trip_without_publishing() {

@@ -77,6 +77,9 @@ impl Overlay {
     pub(super) fn move_dock(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
         if let Some((dx, dy)) = self.handle_offset {
             self.dock_anchor = self.point(w, e.position);
+            if self.mode == Mode::Shot {
+                self.selection.pointer = self.dock_anchor;
+            }
             self.dock = Some((f32::from(e.position.x) - dx, f32::from(e.position.y) - dy));
             cx.notify();
         }
@@ -122,7 +125,11 @@ impl Overlay {
             .py(px(6.))
             .occlude()
             .cursor_default()
-            .on_mouse_move(cx.listener(Self::move_dock))
+            .when_else(
+                self.mode == Mode::Shot,
+                |s| s.on_mouse_move(cx.listener(Self::motion)),
+                |s| s.on_mouse_move(cx.listener(Self::move_dock)),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

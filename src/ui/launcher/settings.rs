@@ -12,12 +12,14 @@ enum Page {
     Capture,
     Privacy,
     About,
+    Sidebar,
 }
-const PAGES: [(Page, &str, Icon); 5] = [
+const PAGES: [(Page, &str, Icon); 6] = [
     (Page::General, "常规", Icon::Tune),
     (Page::Keys, "快捷键", Icon::Keys),
     (Page::Capture, "截图与录屏", Icon::Capture),
     (Page::Privacy, "内容与隐私", Icon::Shield),
+    (Page::Sidebar, "侧栏", Icon::Pin),
     (Page::About, "更新与关于", Icon::Refresh),
 ];
 #[derive(Clone, Copy)]
@@ -45,7 +47,7 @@ pub(super) struct Settings {
     pub(super) visible: bool,
     page: Page,
     pub(super) listening: Option<usize>,
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
     confirm: Option<Op>,
 }
 impl Launcher {
@@ -62,6 +64,12 @@ impl Launcher {
         self.settings.visible = true;
         w.focus(&self.focus, cx);
         cx.notify()
+    }
+    pub(super) fn open_sidebar_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(w, cx);
+        if self.settings.visible {
+            self.settings.page = Page::Sidebar;
+        }
     }
     pub(super) fn leave_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings {
@@ -268,6 +276,7 @@ impl Launcher {
                     }
                     Page::Privacy => ".local/previews/settings-privacy.png",
                     Page::Capture => ".local/previews/settings-capture.png",
+                    Page::Sidebar => ".local/previews/settings-sidebar.png",
                     Page::About => ".local/previews/settings-update.png",
                 })
                 .unwrap();
@@ -713,6 +722,7 @@ impl Settings {
                 ))
                 .child(note("内容保存在本机。复制密码或验证码前，请先暂停记录。"))
             }
+            Page::Sidebar => body.child(app.sidebar_settings(cx)),
             Page::About => {
                 let control = match app.update {
                     updates::State::Found(_) => {

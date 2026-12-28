@@ -1,5 +1,6 @@
 mod input;
 mod live;
+mod loupe;
 mod modes;
 mod product;
 #[cfg(all(test, feature = "visual-tests"))]
@@ -59,6 +60,7 @@ pub(super) struct Overlay {
     mask_note: gpui::SharedString,
     image: Arc<RenderImage>,
     selection: Selection,
+    loupe: loupe::Loupe,
     focus: FocusHandle,
     services: Services,
     done: async_channel::Sender<Finish>,
@@ -163,6 +165,7 @@ impl Overlay {
             snap,
             image,
             selection,
+            loupe: Default::default(),
             focus,
             services,
             done,
@@ -760,6 +763,9 @@ impl Render for Overlay {
         }
         if !dragging {
             root = root.child(self.mode_strip(m, cx));
+        }
+        if self.mode == Mode::Shot && !self.closing && !self.busy {
+            root = root.child(self.loupe_panel(m, &bar));
         }
         root
     }

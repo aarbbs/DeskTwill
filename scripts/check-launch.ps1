@@ -1,11 +1,13 @@
 # By default verify the packaged launcher. MCP modes only use synthetic input
 # and their own instrumented test process on a fresh, verified desktop.
-param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio, [switch]$Foreground)
+param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio, [switch]$Foreground, [switch]$Background)
 
 $ErrorActionPreference = 'Stop'
 if (-not ('DeskTwillTestDesktop' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'TestDesktop.cs')
 }
+if ($Foreground -and $Background) { throw 'Choose one launcher position' }
+if (-not ($Mcp -or $McpStdio -or $TestDesktop -or $Background)) { $Foreground = $true }
 if ($Foreground) {
     if ($TestDesktop -or $Mcp -or $McpStdio) {
         throw 'Foreground mode is for the launcher only. MCP requires its dedicated desktop.'

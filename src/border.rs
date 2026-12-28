@@ -196,6 +196,7 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "displays a full-screen test border"]
     fn native_hollow_no_activate_and_cleanup() {
         crate::native::init();
         for (area, scale) in [

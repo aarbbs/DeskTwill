@@ -136,6 +136,13 @@ impl Overlay {
             w.render_to_image().unwrap().save(file).unwrap();
             return true;
         }
+        if k == "f10" && self.mode == Mode::Shot && self.proof == 0 {
+            w.render_to_image()
+                .unwrap()
+                .save(".local/previews/loupe.png")
+                .unwrap();
+            return true;
+        }
         if k == "f10" && self.proof != 0 {
             let frame = w.render_to_image().unwrap();
             let (width, height) = (500 * self.proof / 100, 340 * self.proof / 100);

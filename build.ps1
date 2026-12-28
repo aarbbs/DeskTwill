@@ -1,23 +1,19 @@
 [CmdletBinding()]
-param([switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
+param([switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
 $surfaceTest = 'capture::content::allowed_window_surface'
+$marketTest = 'ui::launcher::packages::tests::published_market_installs_and_reopens'
 $suite = $Check -or $Smoke -or $Previews
-if ($suite -or $Foreground) {
+$extended = $Smoke -or $Previews
+if ($extended -or $Foreground -or $TestDesktop) {
     if (-not ('DeskTwillTestDesktop' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'scripts\TestDesktop.cs')
     }
     if ($TestDesktop) {
+        if (-not $extended) { throw 'Only extended tests need a desktop worker' }
         [DeskTwillTestDesktop]::Verify($TestDesktop)
-        Write-Output "Running tests on $TestDesktop (non-input desktop)"
-    } elseif ($suite) {
-        # Each higher level includes the preceding checks.
-        $mode = if ($Previews) { '-Previews' } elseif ($Smoke) { '-Smoke' } else { '-Check' }
-        if ($Foreground) { $mode += ' -Foreground' }
-        [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
-        if (-not $Foreground) { return }
     }
 }
 
@@ -28,38 +24,24 @@ function Invoke-DeskTwillBuildTool {
     if ($LASTEXITCODE -ne 0) { throw "$Program $Arguments failed with exit code $LASTEXITCODE" }
 }
 
-function Test-DeskTwillWindowSurface {
-    # On some inactive desktops WGC reports 0x0 for every window. Check an
-    # independent, owned window first so real capture test failures still fail.
-    [DeskTwillTestDesktop]::Verify($TestDesktop)
-    Add-Type -AssemblyName System.Windows.Forms,System.Runtime.WindowsRuntime
-    $factory = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeMarshal]::GetActivationFactory(
-        [Windows.Graphics.Capture.GraphicsCaptureItem,Windows.Graphics.Capture,ContentType=WindowsRuntime])
-    $probe = New-Object System.Windows.Forms.Form
-    try {
-        $probe.FormBorderStyle = 'None'
-        $probe.ClientSize = New-Object System.Drawing.Size(320,180)
-        [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $probe.Handle, $PID)
-        $probe.Show()
-        foreach ($delay in 100,600) {
-            [System.Windows.Forms.Application]::DoEvents()
-            Start-Sleep -Milliseconds $delay
-            try {
-                $size = [DeskTwillTestDesktop]::ProbeItem($TestDesktop, $factory, $probe.Handle).Size
-            } catch [System.UnauthorizedAccessException] {
-                # A denied WGC probe is distinct from failure to verify isolation.
-                [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $probe.Handle, $PID)
-                Write-Warning 'Windows.Graphics.Capture denied the isolated desktop probe.'
-                return $false
-            }
-            if ($size.Width -ne 0 -or $size.Height -ne 0) { return $true }
-        }
-        return $false
-    } finally { $probe.Dispose() }
-}
-
+$testMutex = $null
+$ownsTestMutex = $false
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    # Desktop workers share hotkeys, preview filenames and a Windows test
+    # executable that cannot be relinked while running. Lock only in the parent.
+    if (($extended -or $Foreground) -and -not $TestDesktop) {
+        $testMutex = [Threading.Mutex]::new($false, 'Local\DeskTwill.WindowTests')
+        try {
+            $ownsTestMutex = $testMutex.WaitOne(0)
+            if (-not $ownsTestMutex) {
+                Write-Output 'Waiting for the previous DeskTwill window checks to finish'
+                $ownsTestMutex = $testMutex.WaitOne()
+            }
+        } catch [Threading.AbandonedMutexException] {
+            $ownsTestMutex = $true
+        }
+    }
     $cache = Join-Path $PSScriptRoot '.local'
     New-Item -ItemType Directory -Force -Path $cache | Out-Null
     $paths = @{
@@ -78,8 +60,39 @@ try {
     if (-not (Test-Path -LiteralPath "$env:RUSTUP_HOME\toolchains\$toolchain\bin\cargo.exe")) {
         Invoke-DeskTwillBuildTool rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','rustfmt,clippy','--no-self-update')
     }
+    # Explicit live check. No desktop, fixture, release API or user profile.
+    if ($CheckMarket) {
+        if ($suite -or $Foreground -or $TestDesktop) { throw 'Run -CheckMarket separately after publishing' }
+        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',$marketTest,'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
+        if (-not ($result -match '^test result: ok\. 1 passed;')) { throw 'Expected one successful live market test' }
+        return
+    }
+    # Only jobs that can show unbounded windows or grab input need this worker.
+    if ($TestDesktop) {
+        $features = @()
+        if ($Previews) { $features = @('--features','visual-tests') }
+        Write-Output "Running extended tests on $TestDesktop (non-input desktop)"
+        Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features +
+            @('--','--ignored','--nocapture','--test-threads=1','--skip',$surfaceTest,'--skip',$marketTest))
+        return
+    }
     Invoke-DeskTwillBuildTool rustc @('-Vv')
-    if ($Foreground -and -not $TestDesktop) {
+    if ($suite) {
+        Write-Output 'Running regular checks in place without visible windows'
+        Invoke-DeskTwillBuildTool cargo @('fmt','--all','--','--check')
+        Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--','-D','warnings')
+        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked')
+    }
+    if ($extended) {
+        $mode = '-Smoke'
+        if ($Previews) {
+            $mode = '-Previews'
+            New-Item -ItemType Directory -Force -Path '.local\previews' | Out-Null
+            Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--features','visual-tests','--','-D','warnings')
+        }
+        [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
+    }
+    if ($Foreground -or $extended) {
         # Only the original caller can run this exact test. No GUI automation,
         # monitor capture or global hotkey tests are dispatched to this desktop.
         [DeskTwillTestDesktop]::VerifyForeground()
@@ -91,29 +104,7 @@ try {
         if (-not ($result -match '^test result: ok\. 1 passed;')) {
             throw "Expected exactly one passing foreground test: $surfaceTest"
         }
-        return
-    }
-    if ($suite) {
-        Invoke-DeskTwillBuildTool cargo @('fmt','--all','--','--check')
-        Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--','-D','warnings')
-        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked')
-    }
-    if ($Smoke -or $Previews) {
-        $features = @()
-        if ($Previews) {
-            New-Item -ItemType Directory -Force -Path '.local\previews' | Out-Null
-            $features = @('--features','visual-tests')
-            Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--features','visual-tests','--','-D','warnings')
-        }
-        $testArgs = @('--','--ignored','--nocapture','--test-threads=1')
-        if ($Foreground) {
-            Write-Output "Deferring $surfaceTest to the foreground worker"
-            $testArgs += @('--skip', $surfaceTest)
-        } elseif (-not (Test-DeskTwillWindowSurface)) {
-            Write-Warning "SKIPPED $surfaceTest - No accessible Windows.Graphics.Capture surface for the isolated desktop probe."
-            $testArgs += @('--skip', $surfaceTest)
-        }
-        Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features + $testArgs)
+        if (-not $suite) { return }
     }
     Invoke-DeskTwillBuildTool cargo @('build','--release','--locked')
     New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
@@ -121,6 +112,8 @@ try {
     Get-FileHash -Algorithm SHA256 -LiteralPath 'dist\DeskTwill.exe'
 }
 finally {
+    if ($ownsTestMutex) { $testMutex.ReleaseMutex() }
+    if ($testMutex) { $testMutex.Dispose() }
     foreach ($name in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
     }

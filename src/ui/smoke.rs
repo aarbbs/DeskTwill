@@ -347,6 +347,27 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     preview();
     #[cfg(feature = "visual-tests")]
     assert!(std::path::Path::new(".local/previews/clip-preview.png").is_file());
+    let before = db.index(Filter::All, "").unwrap();
+    tap(819, 87); // Reuse the image and keep its preview selected.
+    pause(180);
+    let after = db.index(Filter::All, "").unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after[0].id, before[1].id);
+    tap(153, 260);
+    pause(200);
+    tap(811, 87); // Reuse the text that is now second.
+    pause(180);
+    let after = db.index(Filter::All, "").unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(
+        crate::clipboard::COPIED_TEXT
+            .lock()
+            .unwrap()
+            .take()
+            .as_deref(),
+        Some("出行清单：车票、相机、充电器")
+    );
     // A preview supports selection, but never accepts editing or writes to the system clipboard.
     tap(153, 209);
     pause(200);
@@ -551,6 +572,17 @@ fn exercise(theme_path: &std::path::Path) {
             press(36, 468);
             assert_eq!(launcher_rect(h), bounds);
             preview();
+            assert!(prefs().plugin_seen.is_empty());
+            press(36, 95);
+            press(610, 404); // Home announcements lead to the market list.
+            assert!(prefs().plugin_seen.is_empty());
+            press(680, 280); // Open just the clipboard release notes.
+            assert_eq!(prefs().plugin_seen.len(), 1);
+            assert!(prefs().plugin_seen.contains_key("clipboard"));
+            assert!(prefs().plugins.is_empty());
+            assert!(db.recording().unwrap().is_none());
+            key(h, VK_ESCAPE);
+            pause(180);
             press(36, 534);
             key(h, VK_ESCAPE);
             pause(180);
@@ -575,7 +607,7 @@ fn exercise(theme_path: &std::path::Path) {
         }
     }
     press(36, 534);
-    for y in [87, 131, 175, 219, 263] {
+    for y in [87, 131, 175, 219, 263, 307] {
         press(146, y);
         preview();
         match y {
@@ -636,8 +668,190 @@ fn exercise(theme_path: &std::path::Path) {
     pause(200);
     assert_eq!(std::fs::read_to_string(theme_path).unwrap(), "dark");
     assert_eq!(CALLS.load(Ordering::SeqCst), 0);
-    println!("Single-window settings: five pages, return, theme, shortcuts and preferences");
+    println!("Single-window settings: six pages, return, theme, shortcuts and preferences");
     exercise_library(h, dpi, theme_path.parent().unwrap());
+    launcher::packages::stage_sample(false, "unique-lines");
+    let packages = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
+    press(36, 468);
+    press(810, 503);
+    assert!(packages.plugin_history("unique-lines").unwrap().is_empty());
+    press(812, 162);
+    pause(250);
+    assert_eq!(packages.packages().unwrap()[0].1, "1.0.0");
+    assert_eq!(packages.plugin_history("unique-lines").unwrap().len(), 1);
+    let prefs = || options::Options::load(&packages).unwrap();
+    press(36, 95);
+    preview();
+    let check_tool = |text: &str| {
+        type_text(h, text);
+        press(818, 136);
+        pause(200);
+        press(803, 338);
+        assert_eq!(
+            crate::clipboard::COPIED_TEXT
+                .lock()
+                .unwrap()
+                .take()
+                .as_deref(),
+            Some(text)
+        );
+        key(h, VK_ESCAPE);
+        pause(180);
+    };
+    press(36, 296);
+    check_tool("侧栏");
+    press(742, 464); // Escape from the rail should have returned home.
+    check_tool("首页");
+    press(36, 360);
+    preview();
+    type_text(h, "去重");
+    key(h, VK_RETURN);
+    pause(180);
+    check_tool("搜索");
+    press(810, 92);
+    preview();
+    press(825, 155);
+    assert!(prefs().sidebar_hidden.contains("notes"));
+    press(805, 287);
+    assert_eq!(prefs().sidebar_order[0], "notes");
+    assert!(prefs().sidebar_hidden.is_empty());
+    press(760, 155);
+    assert_eq!(prefs().sidebar_order[0], "clipboard");
+    press(760, 155);
+    assert_eq!(prefs().sidebar_order[0], "notes");
+    key(h, VK_ESCAPE);
+    pause(180);
+    press(36, 468);
+    println!(
+        "Installed plugin verified from homepage, sidebar and search, with persisted ordering"
+    );
+    press(682, 162); // Open the installed WebAssembly tool.
+    type_text(h, "上海");
+    key(h, VK_RETURN);
+    type_text(h, "杭州");
+    key(h, VK_RETURN);
+    type_text(h, "上海");
+    press(818, 136);
+    pause(250);
+    preview();
+    press(803, 338);
+    assert_eq!(
+        crate::clipboard::COPIED_TEXT
+            .lock()
+            .unwrap()
+            .take()
+            .as_deref(),
+        Some("上海\n杭州")
+    );
+    press(36, 158); // Navigate directly to notes, then reopen the tool.
+    press(36, 468);
+    press(682, 162);
+    type_text(h, "苏州");
+    press(818, 136);
+    pause(250);
+    press(803, 338);
+    assert_eq!(
+        crate::clipboard::COPIED_TEXT
+            .lock()
+            .unwrap()
+            .take()
+            .as_deref(),
+        Some("苏州"),
+        "input must be discarded even when leaving via the sidebar"
+    );
+    key(h, VK_ESCAPE);
+    pause(180);
+    launcher::packages::stage_sample(true, "unique-lines");
+    press(810, 503);
+    preview();
+    press(565, 162); // Preview an update without adding it to local history.
+    assert_eq!(packages.plugin_history("unique-lines").unwrap().len(), 1);
+    press(628, 172); // Update directly from this plugin's log.
+    pause(250);
+    assert_eq!(packages.packages().unwrap()[0].1, "1.0.1");
+    let releases = packages.plugin_history("unique-lines").unwrap();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].version, "1.0.1");
+    assert_eq!(releases[1].version, "1.0.0");
+    assert!(
+        releases
+            .iter()
+            .all(|r| r.was_installed && r.installed_on.is_some())
+    );
+    press(810, 88); // Back to the list, reopen the saved history.
+    press(621, 162);
+    preview();
+    key(h, VK_ESCAPE);
+    pause(180);
+    press(812, 162);
+    press(794, 162);
+    assert!(packages.packages().unwrap().is_empty());
+    // Use a fresh identity for a direct first install of the latest artifact.
+    launcher::packages::stage_sample(true, "fresh-lines");
+    press(810, 503);
+    press(812, 162);
+    pause(250);
+    let fresh = packages.plugin_history("fresh-lines").unwrap();
+    assert_eq!(fresh.len(), 2);
+    assert!(fresh[0].was_installed && fresh[0].installed_on.is_some());
+    assert!(!fresh[1].was_installed && fresh[1].installed_on.is_none());
+    press(621, 162);
+    preview();
+    key(h, VK_ESCAPE);
+    pause(180);
+    // Simulate the previous host's current-version-only log in this temporary
+    // test profile. The explicit backfill must leave the installed module alone.
+    let old_profile =
+        rusqlite::Connection::open(theme_path.parent().unwrap().join("desktwill.sqlite3")).unwrap();
+    old_profile
+        .execute_batch(
+            "DELETE FROM plugin_releases WHERE id='fresh-lines' AND was_installed=0;
+         UPDATE plugin_releases SET sequence=NULL WHERE id='fresh-lines';",
+        )
+        .unwrap();
+    drop(old_profile);
+    let before = packages.module("fresh-lines", "1.0.1").unwrap();
+    press(621, 162);
+    assert_eq!(packages.plugin_history("fresh-lines").unwrap().len(), 1);
+    press(816, 252); // 补齐日志
+    pause(250);
+    assert_eq!(packages.plugin_history("fresh-lines").unwrap(), fresh);
+    assert_eq!(packages.module("fresh-lines", "1.0.1").unwrap(), before);
+    key(h, VK_ESCAPE);
+    pause(180);
+    press(812, 162);
+    press(794, 162);
+    assert!(packages.packages().unwrap().is_empty());
+    for id in ["demo-one", "demo-two", "demo-three"] {
+        launcher::packages::stage_sample(true, id);
+        press(810, 503);
+        press(812, 162);
+        pause(250);
+    }
+    assert_eq!(packages.packages().unwrap().len(), 3);
+    // Four shortcuts leave the bottom controls accessible. Two independent
+    // tools with the same display name must never share their scratch buffers.
+    press(36, 273);
+    type_text(h, "不能泄漏");
+    press(36, 329);
+    check_tool("直接切换");
+    press(36, 392);
+    type_text(h, "demo-two");
+    key(h, VK_RETURN);
+    pause(180);
+    check_tool("更多工具");
+    press(805, 212); // Pin an overflow result directly from the filtered list.
+    assert_eq!(prefs().sidebar_order[0], "demo-two");
+    press(36, 534);
+    press(146, 263);
+    key(h, VK_ESCAPE);
+    pause(160);
+    println!("Four shortcuts, same-name plugin isolation and overflow search passed");
+    press(36, 95);
+    assert_eq!(packages.plugin_history("unique-lines").unwrap(), releases);
+    println!(
+        "Independent plugin discovery, run, update, full offline history on first install and removal passed"
+    );
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     click(h, 165 * dpi / 96, 90 * dpi / 96);
     let overlay = wait(SHOT);
@@ -912,6 +1126,15 @@ fn edit_and_review() {
     click(h, 390, 37);
     click(h, 520, 586);
     click(h, 512, 638);
+    #[cfg(feature = "visual-tests")]
+    {
+        // Same annotations as the final preview, with the loupe on the opposite side.
+        mouse(h, WM_MOUSEMOVE, 145, 145);
+        key(h, VK_F);
+        pause(120);
+        key(h, VK_F10);
+        pause(150);
+    }
     click(h, 854, 586);
     pause(320);
     assert!(find(SHOT, true).is_null());
@@ -1271,6 +1494,19 @@ fn gpui_synthetic_desktop() {
         let preview = image::open(".local/previews/selection.png")
             .unwrap()
             .into_rgb8();
+        let left_loupe = image::open(".local/previews/loupe.png")
+            .unwrap()
+            .into_rgb8();
+        // At (145,145) the fixture has a 6 px teal stripe, magnified to 24 px.
+        // Inspect a row away from the reticle and check both sharp transitions.
+        for x in (1..72).chain(76..132) {
+            let expected = if (64..88).contains(&x) {
+                [0x0a, 0x76, 0x6a]
+            } else {
+                [0xff, 0xfc, 0xf2]
+            };
+            assert_eq!(left_loupe.get_pixel(171 + x, 205).0, expected, "column {x}");
+        }
         let png = image::open(".local/previews/annotated.png")
             .unwrap()
             .into_rgb8();
@@ -1278,8 +1514,9 @@ fn gpui_synthetic_desktop() {
         let mut mismatches = 0;
         for y in 3..457 {
             for x in 3..797 {
-                mismatches +=
-                    usize::from(preview.get_pixel(x + 100, y + 92) != png.get_pixel(x, y));
+                // Check every exported pixel against the frame in which it is unobstructed.
+                let frame = if x < 400 { &preview } else { &left_loupe };
+                mismatches += usize::from(frame.get_pixel(x + 100, y + 92) != png.get_pixel(x, y));
             }
         }
         println!("GPUI vs annotated PNG interior RGB mismatches: {mismatches}");

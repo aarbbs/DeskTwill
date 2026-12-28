@@ -20,10 +20,18 @@ pub(super) const HISTORY: Consent = Consent {
     detail: "在本机加密保存新复制的文字和图片，可能含密码或验证码。",
 };
 
+pub(super) struct Change {
+    pub published: &'static str,
+    pub added: bool,
+    pub summary: &'static str,
+}
+
 pub(super) struct Plugin {
     pub id: &'static str,
+    pub version: &'static str,
     pub title: &'static str,
     pub description: &'static str,
+    pub change: Option<Change>,
     pub icon: Icon,
     pub section: Section,
     default_enabled: bool,
@@ -50,8 +58,10 @@ impl Plugin {
 }
 pub(super) static NOTES: Plugin = Plugin {
     id: "notes",
+    version: "1.0.0",
     title: "便签",
     description: "随手记下想法，自动保存到本机，支持搜索和置顶。",
+    change: None,
     icon: Icon::Note,
     section: Section::Notes,
     default_enabled: true,
@@ -61,8 +71,14 @@ pub(super) static NOTES: Plugin = Plugin {
 };
 pub(super) static CLIPS: Plugin = Plugin {
     id: "clipboard",
+    version: "1.1.0",
     title: "剪贴板",
     description: "查找并复用复制过的文字和图片。记录内容需单独授权。",
+    change: Some(Change {
+        published: "2026-12-28",
+        added: false,
+        summary: "重复复制时将原记录移到最前，也可以只复制选中的文字。",
+    }),
     icon: Icon::History,
     section: Section::History,
     default_enabled: true,
@@ -77,8 +93,14 @@ pub(super) static CLIPS: Plugin = Plugin {
 };
 pub(super) static COUNTER: Plugin = Plugin {
     id: "text-count",
+    version: "1.0.0",
     title: "字数统计",
     description: "输入或粘贴文本，实时统计字符、行数和 UTF-8 字节数。",
+    change: Some(Change {
+        published: "2026-12-28",
+        added: true,
+        summary: "实时统计字符、非空白字符、行数和 UTF-8 字节数。",
+    }),
     icon: Icon::Text,
     section: Section::Counter,
     default_enabled: false,

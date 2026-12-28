@@ -97,6 +97,26 @@ pub struct Entry {
 
 pub struct Store(Connection);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRelease {
+    pub version: String,
+    pub published: String,
+    pub changes: String,
+    pub installed_on: Option<String>,
+    pub was_installed: bool,
+    pub sequence: Option<u32>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseNote {
+    pub sequence: u32,
+    pub version: semver::Version,
+    pub published: String,
+    pub changes: String,
+    pub sha256: String,
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         ensure!(dir.is_absolute(), "本地数据目录不可用");
@@ -134,11 +154,34 @@ impl Store {
             _ => anyhow::bail!("请升级 DeskTwill 后再打开本地数据"),
         }
         // Additive, so an existing v1 profile remains usable with the previous binary.
+        // Old rows tie at zero and retain their original id order. A separate
+        // sequence keeps preview/selection ids stable even within one second.
+        if !tx.column_exists(None, "clips", "recency")? {
+            tx.execute_batch("ALTER TABLE clips ADD COLUMN recency INTEGER NOT NULL DEFAULT 0;")?;
+        }
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_options (
+            "CREATE INDEX IF NOT EXISTS recent_clips ON clips(recency DESC, id DESC);
+             CREATE TABLE IF NOT EXISTS plugin_packages (
+                 id TEXT PRIMARY KEY, version TEXT NOT NULL, manifest TEXT NOT NULL,
+                 module BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE IF NOT EXISTS plugin_releases (
+                 id TEXT NOT NULL, version TEXT NOT NULL, published TEXT NOT NULL,
+                 changes TEXT NOT NULL, installed_at INTEGER, was_installed INTEGER NOT NULL DEFAULT 1,
+                 sequence INTEGER, PRIMARY KEY(id, version)
+             );
+             CREATE TABLE IF NOT EXISTS app_options (
             name TEXT PRIMARY KEY, value TEXT NOT NULL
         );",
         )?;
+        // The earlier table contained only real local installs, even for legacy
+        // packages whose installation dates were unknown.
+        if !tx.column_exists(None, "plugin_releases", "was_installed")? {
+            tx.execute_batch(
+                "ALTER TABLE plugin_releases ADD COLUMN was_installed INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE plugin_releases ADD COLUMN sequence INTEGER;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -162,6 +205,161 @@ impl Store {
 
     pub fn limit(&self) -> Result<i64> {
         Self::read_limit(&self.0)
+    }
+
+    // Keep code out of the startup query. No per-plugin paths or file extraction.
+    pub fn packages(&self) -> Result<Vec<(String, String, String, bool)>> {
+        let mut query = self
+            .0
+            .prepare("SELECT id,version,manifest,enabled FROM plugin_packages")?;
+        Ok(query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn module(&self, id: &str, version: &str) -> Result<Vec<u8>> {
+        Ok(self.0.query_row(
+            "SELECT module FROM plugin_packages WHERE id=?1 AND version=?2 AND enabled AND length(module)<=1048576",
+            [id, version], |r| r.get(0),
+        )?)
+    }
+
+    // Backfill the installed manifest on migration. Built-in tools also keep their
+    // release notes across host upgrades. Never invent an installation timestamp.
+    pub fn remember_release(
+        &self,
+        id: &str,
+        version: &str,
+        published: &str,
+        changes: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO plugin_releases(id,version,published,changes) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id,version) DO NOTHING",
+            params![id, version, published, changes],
+        )?;
+        Ok(())
+    }
+
+    pub fn needs_history(&self, id: &str, version: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT sequence IS NULL FROM plugin_releases WHERE id=?1 AND version=?2",
+            [id, version],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn plugin_history(&self, id: &str) -> Result<Vec<PluginRelease>> {
+        let mut query = self.0.prepare(
+            "SELECT version,published,changes,date(installed_at,'unixepoch','localtime'),was_installed,sequence
+             FROM plugin_releases WHERE id=?1",
+        )?;
+        let mut releases = query
+            .query_map([id], |row| {
+                Ok(PluginRelease {
+                    version: row.get(0)?,
+                    published: row.get(1)?,
+                    changes: row.get(2)?,
+                    installed_on: row.get(3)?,
+                    was_installed: row.get(4)?,
+                    sequence: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        releases.sort_by_cached_key(|r| std::cmp::Reverse(semver::Version::parse(&r.version).ok()));
+        Ok(releases)
+    }
+
+    fn write_releases(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        notes: &[ReleaseNote],
+        installing: bool,
+    ) -> Result<()> {
+        // Never turn a downloaded note into an install event. Preserve the
+        // original snapshot and timestamp on repeated imports and reinstalls.
+        let mut insert = tx.prepare(
+            "INSERT INTO plugin_releases(id,version,published,changes,sequence,was_installed,installed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?6 THEN unixepoch() END)
+             ON CONFLICT(id,version) DO UPDATE SET
+                sequence=excluded.sequence,
+                installed_at=CASE WHEN was_installed THEN installed_at ELSE excluded.installed_at END,
+                was_installed=max(was_installed,excluded.was_installed)
+             WHERE sequence IS NULL OR (excluded.was_installed AND NOT was_installed)"
+        )?;
+        for (index, note) in notes.iter().enumerate() {
+            let installed = installing && index + 1 == notes.len();
+            insert.execute(params![
+                id,
+                note.version.to_string(),
+                note.published,
+                note.changes,
+                note.sequence,
+                installed
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn complete_history(&self, id: &str, notes: &[ReleaseNote]) -> Result<()> {
+        let version = notes.last().context("没有更新日志")?.version.to_string();
+        let tx = self.0.unchecked_transaction()?;
+        ensure!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_packages WHERE id=?1 AND version=?2)",
+            params![id, version],
+            |row| row.get::<_, bool>(0)
+        )?);
+        Self::write_releases(&tx, id, notes, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // The validated module, manifest and entire release history commit together.
+    // Don't resurrect an uninstall or overwrite a concurrent upgrade.
+    pub fn install_package(
+        &self,
+        id: &str,
+        notes: &[ReleaseNote],
+        manifest: &str,
+        module: &[u8],
+        previous: Option<&str>,
+    ) -> Result<()> {
+        let version = notes.last().context("没有更新日志")?.version.to_string();
+        let tx = self.0.unchecked_transaction()?;
+        if let Some(old) = previous {
+            ensure!(tx.execute(
+                "UPDATE plugin_packages SET version=?2,manifest=?3,module=?4 WHERE id=?1 AND version=?5",
+                params![id, version, manifest, module, old],
+            )? == 1);
+        } else {
+            tx.execute(
+                "INSERT INTO plugin_packages(id,version,manifest,module) VALUES(?1,?2,?3,?4)",
+                params![id, version, manifest, module],
+            )?;
+        }
+        Self::write_releases(&tx, id, notes, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_package_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "UPDATE plugin_packages SET enabled=?2 WHERE id=?1",
+                params![id, enabled]
+            )? == 1
+        );
+        Ok(())
+    }
+
+    pub fn uninstall_package(&self, id: &str, version: &str) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "DELETE FROM plugin_packages WHERE id=?1 AND version=?2",
+                [id, version]
+            )? == 1
+        );
+        Ok(())
     }
 
     fn read_limit(conn: &Connection) -> Result<i64> {
@@ -208,7 +406,7 @@ impl Store {
             // The byte budget is enforced on insert. A preference change
             // should remove exactly the excess oldest records, if any.
             tx.execute(
-                "DELETE FROM clips WHERE id IN (SELECT id FROM clips ORDER BY id LIMIT ?1)",
+                "DELETE FROM clips WHERE id IN (SELECT id FROM clips ORDER BY recency, id LIMIT ?1)",
                 [remove],
             )?;
         }
@@ -240,6 +438,23 @@ impl Store {
         tx.execute_batch("UPDATE preferences SET generation=generation+1; DELETE FROM clips;")?;
         tx.commit()?;
         Ok(())
+    }
+
+    // Only touch metadata after a successful full-entry copy. A paused,
+    // deleted or cleared entry must never be recreated by a late copy.
+    pub fn reuse(&self, id: i64) -> Result<bool> {
+        Self::promote(&self.0, id)
+    }
+
+    fn promote(db: &Connection, id: i64) -> Result<bool> {
+        // No write or list refresh for another copy of the head within the
+        // timestamp's resolution. A different row must still move immediately.
+        Ok(db.execute(
+            "UPDATE clips SET recency=(SELECT max(recency)+1 FROM clips), created=unixepoch()
+             WHERE id=?1 AND (SELECT enabled FROM preferences)
+             AND (created<>unixepoch() OR id<>(SELECT id FROM clips ORDER BY recency DESC,id DESC LIMIT 1))",
+            [id],
+        )? != 0)
     }
 
     // A sequence captured before pause/clear may still be encoding on another thread.
@@ -291,26 +506,35 @@ impl Store {
         )? {
             return Ok(false);
         }
-        let previous: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT payload FROM clips WHERE id=(SELECT max(id) FROM clips)
-             AND width=?1 AND height=?2 AND length(payload)=?3",
-                params![w, h, payload.len() as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(bytes) = previous
-            && protect(&bytes, false).is_ok_and(|old| old == data)
+        // DPAPI ciphertext is randomized. Narrow the bounded scan by dimensions
+        // and encrypted size, then compare complete contents, never previews.
+        let mut existing = None;
         {
-            return Ok(false);
+            let mut candidates = tx.prepare_cached(
+                "SELECT id,payload FROM clips WHERE width=?1 AND height=?2 AND length(payload)=?3
+                 ORDER BY recency DESC, id DESC",
+            )?;
+            let mut rows = candidates.query(params![w, h, payload.len() as i64])?;
+            while let Some(row) = rows.next()? {
+                if protect(row.get_ref(1)?.as_blob()?, false).is_ok_and(|old| old == data) {
+                    existing = Some(row.get::<_, i64>(0)?);
+                    break;
+                }
+            }
         }
-        tx.execute(
-            "INSERT INTO clips(payload,preview,width,height) VALUES(?1,?2,?3,?4)",
-            params![payload, preview, w, h],
-        )?;
-        Self::trim(&tx, Self::read_limit(&tx)?)?;
+        let changed = if let Some(id) = existing {
+            Self::promote(&tx, id)?
+        } else {
+            tx.execute(
+                "INSERT INTO clips(payload,preview,width,height,recency)
+                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(recency),0)+1 FROM clips))",
+                params![payload, preview, w, h],
+            )?;
+            Self::trim(&tx, Self::read_limit(&tx)?)?;
+            true
+        };
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn trim(tx: &Connection, limit: i64) -> Result<()> {
@@ -319,7 +543,7 @@ impl Store {
                 SELECT id FROM (
                     SELECT id, row_number() OVER recent AS position,
                         sum(length(payload)+length(preview)) OVER recent AS bytes
-                    FROM clips WINDOW recent AS (ORDER BY id DESC)
+                    FROM clips WINDOW recent AS (ORDER BY recency DESC, id DESC)
                 ) WHERE position>?1 OR bytes>?2
              )",
             params![limit, HISTORY_BYTES],
@@ -348,7 +572,7 @@ impl Store {
             } else {
                 ""
             };
-            format!("SELECT id,0{columns} FROM clips {condition} ORDER BY id DESC")
+            format!("SELECT id,0{columns} FROM clips {condition} ORDER BY recency DESC, id DESC")
         };
         let mut statement = self.0.prepare_cached(&sql)?;
         let mut rows = statement.query([])?;
@@ -531,6 +755,52 @@ mod tests {
     }
 
     #[test]
+    fn failed_release_note_rolls_back_the_entire_plugin_update() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path())?;
+        let manifest = r#"{"published":"2026-12-28","changes":"首次发布"}"#;
+        let note = |patch| ReleaseNote {
+            sequence: patch as u32 + 1,
+            version: semver::Version::new(1, 0, patch),
+            published: "2026-12-28".into(),
+            changes: "发布说明".into(),
+            sha256: "f".repeat(64),
+        };
+        db.install_package("test", &[note(0)], manifest, b"old", None)?;
+        db.0.execute_batch(
+            "CREATE TRIGGER refuse_log BEFORE INSERT ON plugin_releases WHEN NEW.version='1.0.2'
+            BEGIN SELECT RAISE(ABORT,'log write failed'); END;",
+        )?;
+        assert!(
+            db.install_package(
+                "test",
+                &[note(0), note(1), note(2)],
+                manifest,
+                b"new",
+                Some("1.0.0")
+            )
+            .is_err()
+        );
+        assert!(
+            db.install_package(
+                "second",
+                &[note(0), note(1), note(2)],
+                manifest,
+                b"new",
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(db.packages()?.len(), 1);
+        assert_eq!(db.module("test", "1.0.0")?, b"old");
+        let log = db.plugin_history("test")?;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].version, "1.0.0");
+        assert!(db.plugin_history("second")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn notes_and_images_survive_reopening_and_history_is_opt_in() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().join("示例数据");
@@ -552,7 +822,9 @@ mod tests {
         };
         assert!(db.record(generation, Clip::Image(image.clone()))?);
         assert!(db.record(generation, Clip::Text("测试内容".into()))?);
-        assert!(!db.record(generation, Clip::Text("测试内容".into()))?);
+        let first = db.index(Filter::Text, "")?[0].id;
+        db.record(generation, Clip::Text("测试内容".into()))?;
+        assert_eq!(db.index(Filter::Text, "")?[0].id, first);
         drop(db);
         let mut db = Store::open(&dir)?;
         assert_eq!(db.recording()?, Some(generation));
@@ -590,6 +862,82 @@ mod tests {
         assert!(!stored.windows(text.len()).any(|v| v == text.as_bytes()));
         db.delete(true, id)?;
         assert!(db.note(id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_keeps_identity_and_only_matches_complete_contents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        db.set_recording(true)?;
+        let g = db.recording()?.unwrap();
+        let text = |end| Clip::Text(format!("{}{}", "相同预览".repeat(30), end));
+        let image = |alpha| {
+            Clip::Image(Bitmap {
+                width: 1,
+                height: 1,
+                bytes: vec![15, 26, 37, alpha],
+            })
+        };
+        db.record(g, text('甲'))?;
+        db.record(g, image(127))?;
+        db.record(g, text('乙'))?;
+        db.record(g, image(255))?;
+        let order = |db: &Store| -> Result<Vec<i64>> {
+            Ok(db.index(Filter::All, "")?.iter().map(|k| k.id).collect())
+        };
+        let ids = order(&db)?;
+        assert_eq!(ids.len(), 4);
+        db.0.execute("UPDATE clips SET created=0", [])?;
+        assert!(db.record(g, text('甲'))?);
+        assert_eq!(order(&db)?, [ids[3], ids[0], ids[1], ids[2]]);
+        assert_eq!(db.index(Filter::Text, "相同预览")?[0].id, ids[3]);
+        assert!(db.record(g, image(127))?);
+        assert_eq!(db.index(Filter::Images, "")?[0].id, ids[2]);
+        assert!(db.reuse(ids[1])?);
+        db.0.execute("UPDATE clips SET created=0 WHERE id=?1", [ids[1]])?;
+        assert!(db.reuse(ids[1])?);
+        let db = Store::open(dir.path())?;
+        assert_eq!(order(&db)?, [ids[1], ids[2], ids[3], ids[0]]);
+        let updated: i64 =
+            db.0.query_row("SELECT count(*) FROM clips WHERE created>0", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(updated, 3);
+        db.set_recording(false)?;
+        assert!(!db.reuse(ids[0])?);
+        assert_eq!(order(&db)?[0], ids[1]);
+        db.set_recording(true)?;
+        db.delete(false, ids[0])?;
+        assert!(!db.reuse(ids[0])?);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_history_and_both_limit_paths_respect_last_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        db.set_recording(true)?;
+        let g = db.recording()?.unwrap();
+        for i in 0..26 {
+            db.record(g, Clip::Text(format!("记录 {i}")))?;
+        }
+        let ids = db.index(Filter::All, "")?;
+        db.0.execute_batch("DROP INDEX recent_clips; ALTER TABLE clips DROP COLUMN recency;")?;
+        drop(db);
+        let mut db = Store::open(dir.path())?;
+        assert_eq!(db.index(Filter::All, "")?[0].id, ids[0].id);
+        assert!(db.reuse(ids[25].id)?);
+        assert_eq!(db.set_limit(25, 1)?, LimitChange::Applied(1));
+        assert!(db.clip(ids[24].id).is_err());
+        assert!(db.record(g, Clip::Text("记录 2".into()))?);
+        assert_eq!(db.index(Filter::All, "")?.len(), 25);
+        db.record(g, Clip::Text("新内容".into()))?;
+        assert!(db.clip(ids[22].id).is_err());
+        let after = db.index(Filter::All, "")?;
+        assert_eq!(after.len(), 25);
+        assert_eq!(after[1].id, ids[23].id);
+        assert_eq!(after[2].id, ids[25].id);
         Ok(())
     }
 

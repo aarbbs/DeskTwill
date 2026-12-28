@@ -265,6 +265,21 @@ impl Overlay {
             self.text_changed(w, cx);
             return;
         }
+        // Sampling stays available during a drag, after text and IME have had first refusal.
+        if self.mode == Mode::Shot && !e.is_held {
+            match k {
+                "f" if !mods.modified() => {
+                    self.loupe.toggle();
+                    cx.notify();
+                    return;
+                }
+                "c" if mods == gpui::Modifiers::secondary_key(cx) => {
+                    self.copy_color(w, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.editor.dragging() || self.selection.dragging() || self.handle_offset.is_some() {
             return;
         }
@@ -295,7 +310,6 @@ impl Overlay {
         match k {
             "enter" if !ctrl => self.command(Action::Copy, w, cx),
             "s" if ctrl => self.command(Action::Save, w, cx),
-            "c" if ctrl => self.command(Action::Copy, w, cx),
             "tab" => {
                 self.flipped = !self.flipped;
                 cx.notify();

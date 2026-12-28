@@ -192,6 +192,7 @@ mod tests {
         assert!(rx.recv_blocking().is_ok());
     }
     #[test]
+    #[ignore = "temporarily registers system-wide shortcuts"]
     fn actual_global_conflict_and_alternative() {
         unsafe {
             // Either this test or a pre-existing holder now occupies the preferred chord.

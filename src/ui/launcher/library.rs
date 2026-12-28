@@ -8,8 +8,8 @@ use crate::{
     store::{Clip, Entry, EntryKey, Store},
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::{ScrollStrategy, Stateful, UniformListScrollHandle, uniform_list};
-use std::{collections::HashMap, ops::Range, path::PathBuf};
+use gpui::{RenderImage, ScrollStrategy, Stateful, UniformListScrollHandle, img, uniform_list};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 use windows_sys::Win32::Foundation::HWND;
 
 #[derive(Clone, Copy)]
@@ -71,6 +71,8 @@ pub(super) struct Library {
     pub(super) section: Section,
     // A scratch buffer never participates in note autosave or search.
     pub(super) counter: Field,
+    pub(super) tool: tool::Tool,
+    pub(super) tool_query: Field,
     pub(super) filter: Filter,
     keys: Vec<EntryKey>,
     rows: HashMap<usize, Row>,
@@ -317,17 +319,37 @@ impl Library {
                         data.preview = Some((id, content));
                         None
                     }
-                    Ok(clip) => Some(if clipboard::copy(copy_to.unwrap(), clip).is_ok() {
-                        ("已复制到剪贴板", false)
-                    } else {
-                        ("复制失败，请重试", true)
-                    }),
+                    Ok(clip) => Some(data.copy_entry(id, copy_to.unwrap(), clip, cx)),
                     Err(_) => Some(("无法读取此记录，请刷新列表", true)),
                 };
                 cx.notify();
             });
         }));
         Ok(())
+    }
+
+    fn copy_entry(
+        &mut self,
+        id: i64,
+        owner: HWND,
+        clip: Clip,
+        cx: &mut Context<Launcher>,
+    ) -> (&'static str, bool) {
+        if clipboard::replay(owner, clip).is_err() {
+            return ("复制失败，请重试", true);
+        }
+        if self.recording {
+            match self.database().and_then(|db| db.reuse(id)) {
+                Ok(true) => {
+                    self.reset_scroll();
+                    self.reload(cx);
+                    return ("已复制，原记录已排到最前", false);
+                }
+                Err(_) => return ("已复制，但无法更新历史记录", true),
+                Ok(false) => {}
+            }
+        }
+        ("已复制到剪贴板", false)
     }
 
     pub(super) fn confirming(&self) -> bool {
@@ -386,20 +408,31 @@ impl Library {
         usize::from(self.filter == Filter::Notes)
     }
     pub(super) fn query_mut(&mut self) -> &mut Field {
+        if self.section == Section::Tools {
+            return &mut self.tool_query;
+        }
         let n = self.index();
         &mut self.queries[n]
     }
     pub(super) fn input(&self) -> Option<&Field> {
-        if self.section == Section::Counter {
+        if self.section == Section::Tool {
+            Some(&self.tool.input)
+        } else if self.section == Section::Counter {
             Some(&self.counter)
         } else if self.searching {
-            Some(&self.queries[self.index()])
+            Some(if self.section == Section::Tools {
+                &self.tool_query
+            } else {
+                &self.queries[self.index()]
+            })
         } else {
             self.draft.as_ref().map(|d| &d.field)
         }
     }
     pub(super) fn input_mut(&mut self) -> Option<&mut Field> {
-        if self.section == Section::Counter {
+        if self.section == Section::Tool {
+            Some(&mut self.tool.input)
+        } else if self.section == Section::Counter {
             Some(&mut self.counter)
         } else if self.searching {
             Some(self.query_mut())
@@ -437,7 +470,7 @@ impl Library {
     pub(super) fn query_changed(&mut self, cx: &mut Context<Launcher>) {
         self.search_task = None;
         self.query_mut().reveal = true;
-        if self.composing() {
+        if self.composing() || self.section == Section::Tools {
             return;
         }
         self.select_after_load = None;
@@ -495,14 +528,23 @@ impl Library {
                 self.draft = None;
                 self.clear_preview(cx)
             }
-            Go(Section::Home | Section::Market | Section::Counter) | Back => {
+            Go(
+                Section::Home | Section::Market | Section::Counter | Section::Tool | Section::Tools,
+            )
+            | Back => {
                 self.clear_preview(cx);
                 self.draft = None;
                 self.section = if let Go(section) = cmd {
                     section
+                } else if self.section == Section::Tool {
+                    self.tool.return_to
                 } else {
                     Section::Home
                 };
+                self.searching = self.section == Section::Tools;
+                if matches!(cmd, Go(Section::Tools)) {
+                    self.tool_query = Field::default();
+                }
                 self.search_task = None;
                 self.release_rows(cx);
                 return Ok(());
@@ -634,7 +676,11 @@ impl Library {
                 return self.load(id, None, cx);
             }
             Copy(id) => {
-                if let Some(selection) = self.selected_clip(id) {
+                if let Some((current, PreviewContent::Text(field))) = &self.preview
+                    && *current == id
+                    && let Some(selection) = field.selected()
+                    && selection.len() < field.buffer.value().len()
+                {
                     clipboard::copy(native::hwnd(w), Clip::Text(selection.to_owned()))?;
                     self.notice = Some(("已复制选中文字", false));
                     return Ok(());
@@ -720,9 +766,21 @@ impl Launcher {
         }
         self.guide = false;
         w.focus(&self.focus, cx);
+        if matches!(cmd, Command::Back)
+            && self.library.section == Section::Market
+            && self.market.viewing_history()
+        {
+            self.leave_history(w, cx);
+            return;
+        }
+        let was_tool = self.library.section == Section::Tool;
         let failed = self.library.execute(cmd, &self.prefs, w, cx).is_err();
+        if was_tool && self.library.section != Section::Tool {
+            // Sidebar navigation and global shortcuts can also leave the tool.
+            self.library.tool = Default::default();
+        }
         if !failed && matches!(cmd, Command::Go(Section::Market)) {
-            self.market = market::Market::default();
+            self.enter_market(cx);
         }
         if failed {
             self.library.notice = Some((
@@ -756,7 +814,10 @@ impl Launcher {
             }
             return;
         }
-        if key == "f" && mods.control && self.library.section.is_library() {
+        if key == "f"
+            && mods.control
+            && (self.library.section.is_library() || self.library.section == Section::Tools)
+        {
             self.library_command(Command::Search, w, cx);
             return;
         }
@@ -768,21 +829,21 @@ impl Launcher {
             return;
         }
         if !self.library.searching
-            && let Some((id, PreviewContent::Text(field))) = &mut self.library.preview
+            && let Some((id, content)) = &mut self.library.preview
         {
-            match key {
-                "a" if mods.control => {
+            match (key, content) {
+                ("c", _) if mods.control => {
+                    let id = *id;
+                    self.library_command(Command::Copy(id), w, cx);
+                    return;
+                }
+                ("a", PreviewContent::Text(field)) if mods.control => {
                     field.select_all();
                     self.library.notice = None;
                     cx.notify();
                     return;
                 }
-                "c" if mods.control && field.selected().is_some() => {
-                    let id = *id;
-                    self.library_command(Command::Copy(id), w, cx);
-                    return;
-                }
-                "escape" if field.selected().is_some() => {
+                ("escape", PreviewContent::Text(field)) if field.selected().is_some() => {
                     field.clear_selection();
                     self.library.notice = None;
                     cx.notify();
@@ -1341,9 +1402,9 @@ impl Launcher {
             pane.child(bar).child(body).child(status(if selected {
                 "Ctrl + C 复制选中内容  ·  Esc 取消选择"
             } else if text {
-                "拖动选取文字  ·  Ctrl + A 全选"
+                "Ctrl + C 复制全文  ·  拖动选取文字  ·  Ctrl + A 全选"
             } else {
-                "剪贴板历史"
+                "Ctrl + C 复制图片"
             }))
         } else {
             let label = if data.search_task.is_some() {

@@ -49,6 +49,13 @@ impl FieldHost for Launcher {
 
 impl Launcher {
     fn editor_changed(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.library.section == Section::Tool {
+            self.library.tool.edited();
+            self.library.notice = None;
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+            return;
+        }
         if self.library.section == Section::Counter {
             self.library.counter.reveal = true;
             self.library.notice = None;
@@ -95,6 +102,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let searching = self.library.searching;
+        let tools = self.library.section == Section::Tools;
         let notes = self.library.section == Section::Notes;
         let Some(draft) = self.library.input_mut() else {
             return;
@@ -106,6 +114,21 @@ impl Launcher {
             if key == "escape" {
                 draft.buffer.clear_mark(true);
                 self.editor_changed(w, cx);
+            }
+            return;
+        }
+        if tools && matches!(key, "enter" | "escape") {
+            if !event.is_held {
+                if key == "enter" {
+                    if let Some((_, first)) = self.filtered_tools().first() {
+                        self.open_entry(&first.id, Section::Tools, w, cx);
+                    }
+                } else if draft.buffer.value().is_empty() {
+                    self.library_command(Command::Back, w, cx);
+                } else {
+                    self.library.tool_query = Field::default();
+                    self.editor_changed(w, cx);
+                }
             }
             return;
         }
@@ -151,9 +174,16 @@ impl Launcher {
     pub(super) fn field(&mut self, search: bool, cx: &mut Context<Self>) -> Div {
         let active = self.prompt.is_none() && search == self.library.searching;
         let (field, kind) = if search {
-            (self.library.query_mut(), Kind::Search)
+            let kind = if self.library.section == Section::Tools {
+                Kind::ToolSearch
+            } else {
+                Kind::Search
+            };
+            (self.library.query_mut(), kind)
         } else if self.library.section == Section::Counter {
             (&mut self.library.counter, Kind::Counter)
+        } else if self.library.section == Section::Tool {
+            (&mut self.library.tool.input, Kind::Plugin)
         } else {
             (&mut self.library.draft.as_mut().unwrap().field, Kind::Note)
         };

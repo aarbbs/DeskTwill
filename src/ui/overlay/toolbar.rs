@@ -141,7 +141,7 @@ impl Bar {
     }
 }
 
-fn panel(p: &Palette) -> Div {
+fn panel(p: &Palette, cx: &Context<Overlay>) -> Div {
     div()
         .flex()
         .items_center()
@@ -153,6 +153,7 @@ fn panel(p: &Palette) -> Div {
         .border_color(rgb(p.line))
         .cursor_default()
         .occlude()
+        .on_mouse_move(cx.listener(Overlay::motion))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
@@ -323,7 +324,7 @@ impl Overlay {
                 !blocked,
                 false,
             ));
-        panel(p)
+        panel(p, cx)
             .absolute()
             .left(px(bar.x))
             .top(px(bar.y))
@@ -525,7 +526,7 @@ impl Overlay {
         } else {
             bar.y + bar.height + 6.
         };
-        panel(p)
+        panel(p, cx)
             .absolute()
             .left(px(bar.x + (bar.width - width) / 2.))
             .top(px(y))

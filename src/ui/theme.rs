@@ -111,6 +111,13 @@ pub struct Button {
 }
 
 impl Button {
+    pub fn with_fill(self, fill: u32) -> Self {
+        Self {
+            fill: Some(fill),
+            ..self
+        }
+    }
+
     pub fn unfilled(self) -> Self {
         Self { fill: None, ..self }
     }
@@ -167,6 +174,7 @@ impl ButtonStyle for Stateful<Div> {
 
 pub struct Palette {
     pub base: u32,
+    pub rail: u32,
     pub panel: u32,
     pub stage: u32,
     pub line: u32,
@@ -180,6 +188,7 @@ pub struct Palette {
     pub warning_bg: u32,
     pub error: u32,
     pub error_bg: u32,
+    pub capture: Button,
     pub primary: Button,
     pub secondary: Button,
     pub quiet: Button,
@@ -195,6 +204,7 @@ pub fn bgra(color: u32) -> [u8; 4] {
 
 pub(super) const LIGHT: Palette = Palette {
     base: 0xf6f7fb,
+    rail: 0xeff1f6,
     panel: 0xffffff,
     stage: 0xe9ecf3,
     line: 0xdfe3ed,
@@ -208,6 +218,7 @@ pub(super) const LIGHT: Palette = Palette {
     warning_bg: 0xffefd9,
     error: 0xb3213e,
     error_bg: 0xffe6ea,
+    capture: Button::filled(0x202249, 0xeaeaff, 0xe2e3ff, 0xd9dcfa),
     primary: Button::filled(0xffffff, 0x514bdc, 0x443ec6, 0x3932ab),
     secondary: Button::filled(0x272e47, 0xeff1f7, 0xe4e7f2, 0xd7daea),
     quiet: Button::plain(0x303853, 0xe9ebf5, 0xdce0ef),
@@ -219,6 +230,7 @@ pub(super) const LIGHT: Palette = Palette {
 
 pub(super) const DARK: Palette = Palette {
     base: 0x13151e,
+    rail: 0x191c27,
     panel: 0x202432,
     stage: 0x0d0f18,
     line: 0x383e51,
@@ -232,6 +244,7 @@ pub(super) const DARK: Palette = Palette {
     warning_bg: 0x483322,
     error: 0xff96aa,
     error_bg: 0x4b2432,
+    capture: Button::filled(0xf2f3ff, 0x272a44, 0x303454, 0x373b5e),
     primary: Button::filled(0x17173e, 0xafb2ff, 0xc3c6ff, 0x979bff),
     secondary: Button::filled(0xebeefb, 0x323647, 0x40455c, 0x4b5066),
     quiet: Button::plain(0xdce1f0, 0x3a4055, 0x494f66),
@@ -241,12 +254,13 @@ pub(super) const DARK: Palette = Palette {
     disabled: Button::disabled(0x81889e, 0x2b2f3e),
 };
 
-pub struct Tip(pub &'static str);
-impl Render for Tip {
+pub struct Tip<T = &'static str>(pub T);
+impl<T: IntoElement + Clone + 'static> Render for Tip<T> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         div()
-            .rounded(px(7.))
+            .max_w(px(360.))
+            .rounded(px(6.))
             .px(px(10.))
             .py(px(6.))
             .bg(rgb(p.panel))
@@ -257,7 +271,7 @@ impl Render for Tip {
             .text_size(px(13.))
             .text_color(rgb(p.text))
             .shadow_md()
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
@@ -315,6 +329,7 @@ mod tests {
         };
         for p in [&LIGHT, &DARK] {
             for button in [
+                p.capture,
                 p.primary,
                 p.secondary,
                 p.selected,
@@ -329,6 +344,9 @@ mod tests {
                 assert_ne!(hover, pressed);
             }
             assert!(p.disabled.feedback.is_none());
+            readable(p.muted, p.rail);
+            readable(p.accent, p.rail);
+            readable(p.quiet.fg, p.base);
             for fg in [p.text, p.muted, p.accent, p.caret, p.warning, p.error] {
                 readable(fg, p.panel);
                 readable(fg, p.base);
