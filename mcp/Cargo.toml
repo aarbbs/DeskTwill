@@ -1,0 +1,71 @@
+# This is a separate Cargo workspace. Never move the patches into the release manifest.
+[workspace]
+
+[package]
+name = "desktwill-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+# Use the app's cfg(test) synthetic input, capture, microphone and clipboard paths.
+[[test]]
+name = "desktwill-mcp"
+path = "main.rs"
+harness = false
+
+[features]
+visual-tests = ["gpui_platform/test-support"]
+
+[dependencies]
+gpui-mcp = { git = "https://github.com/themixednuts/gpui-mcp", rev = "08825ac35de2a5a9c35f2523e2ba1d4b0514aee6" }
+anyhow = "1"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+winreg = "0.56"
+semver = "1"
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+serde_json = "1"
+tempfile = "3"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+unicode-segmentation = "1"
+windows = { version = "=0.62.2", features = [
+    "Globalization", "Graphics_Imaging", "Media_Ocr",
+    "Security_Cryptography", "Storage_Streams", "Win32_System_WinRT",
+    "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+    "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture"
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Media_Audio",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange", "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading", "Win32_System_StationsAndDesktops",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[patch.crates-io]
+gpui = { git = "https://github.com/themixednuts/gpui-mcp", rev = "08825ac35de2a5a9c35f2523e2ba1d4b0514aee6" }
+gpui_renderer_d3d11 = { git = "https://github.com/themixednuts/gpui-mcp", rev = "08825ac35de2a5a9c35f2523e2ba1d4b0514aee6" }
+
+[profile.dev]
+debug = 0
+
+# On the inactive desktop DXGI rejects DXGI_CREATE_FACTORY_DEBUG with
+# DXGI_ERROR_INVALID_CALL, which the upstream SDK-missing fallback cannot catch.
+[profile.dev.package.gpui_renderer_d3d11]
+debug-assertions = false

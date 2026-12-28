@@ -1,0 +1,22 @@
+# Local toolchains, builds, preview output and private backups
+/.local/
+/target/
+/mcp/target/
+/dist/
+
+# Runtime data and local configuration
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.exe
+*.exe.previous
+*.pdb
+*.tmp
+.env
+.env.*
+DeskTwill-mask.txt
+Thumbs.db
+.DS_Store
+/mcp/dsh-bundle/cordis.patch.yml

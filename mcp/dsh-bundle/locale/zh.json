@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DeskTwill GPUI 界面调试工具",
+    "description": "通过 stdio 连接项目内的 gpui-mcp 服务，让代理在隔离的 Windows 测试桌面上检查并操作 DeskTwill 的 GPUI 测试程序：列出并选择窗口、读取控件树、发送指针与键盘输入以及渲染预览。首次调用工具时才会构建并启动测试程序；此 bundle 仅用于 DeskTwill 开发，并依赖固定路径下的仓库。"
+  }
+}

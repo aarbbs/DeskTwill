@@ -1,0 +1,272 @@
+//! Native integration stays on the launcher's UI thread. No shell or registry
+//! interaction from isolated desktops, including packaged launch checks.
+use anyhow::{Result, ensure};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::{
+        LibraryLoader::GetModuleHandleW, StationsAndDesktops::*, Threading::GetCurrentThreadId,
+    },
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+use winreg::{RegKey, enums::*};
+
+pub fn isolated() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    unsafe {
+        let mut buf = [0u16; 256];
+        let mut needed = 0;
+        if GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()),
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut needed,
+        ) == 0
+        {
+            return true;
+        }
+        String::from_utf16_lossy(&buf).starts_with("DeskTwill-Test-")
+    }
+}
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+fn login_command() -> Result<String> {
+    let exe = std::env::current_exe()?;
+    Ok(format!(
+        "\"{}\" --startup",
+        exe.to_str()
+            .ok_or_else(|| anyhow::anyhow!("应用路径无效"))?
+    ))
+}
+pub fn login() -> bool {
+    if isolated() {
+        return false;
+    }
+    let value = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("DeskTwill"));
+    value.is_ok_and(|v| login_command().is_ok_and(|ours| ours.eq_ignore_ascii_case(&v)))
+}
+pub fn set_login(enable: bool) -> Result<()> {
+    ensure!(!isolated(), "测试桌面禁止更改登录项");
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
+    if enable {
+        key.set_value("DeskTwill", &login_command()?)?;
+    } else if login() {
+        key.delete_value("DeskTwill")?;
+    }
+    ensure!(login() == enable, "登录设置未生效");
+    Ok(())
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+const EVENT: u32 = WM_APP + 0x51a;
+const REOPEN: u32 = EVENT + 2;
+const PROP: &str = "DeskTwill.Main.C038A64A";
+const SUB: usize = 0x4454;
+#[derive(Clone, Copy)]
+pub enum Action {
+    Show,
+    Notes,
+    History,
+    Settings,
+    Quit,
+}
+pub fn existing(startup: bool) -> bool {
+    unsafe extern "system" fn visit(h: HWND, l: LPARAM) -> i32 {
+        unsafe {
+            if !GetPropW(h, wide(PROP).as_ptr()).is_null() {
+                *(l as *mut HWND) = h;
+                return 0;
+            }
+        }
+        1
+    }
+    if isolated() {
+        return false;
+    }
+    unsafe {
+        let mut found: HWND = null_mut();
+        EnumWindows(Some(visit), (&raw mut found) as isize);
+        !found.is_null() && (startup || PostMessageW(found, REOPEN, 0, 0) != 0)
+    }
+}
+fn notify(h: HWND, action: u32) -> bool {
+    unsafe {
+        let mut info = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: h,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: EVENT,
+            hIcon: LoadIconW(GetModuleHandleW(null()), 1usize as _),
+            ..Default::default()
+        };
+        for (dst, src) in info.szTip.iter_mut().zip("DeskTwill".encode_utf16()) {
+            *dst = src;
+        }
+        Shell_NotifyIconW(action, &info) != 0
+    }
+}
+pub fn show(h: HWND) {
+    unsafe {
+        ShowWindow(
+            h,
+            if IsIconic(h) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(h);
+    }
+}
+fn menu(h: HWND) -> Option<Action> {
+    unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return None;
+        }
+        for (i, name) in ["打开 DeskTwill", "便签", "剪贴板历史", "设置", "退出程序"]
+            .iter()
+            .enumerate()
+        {
+            if i == 4 {
+                AppendMenuW(m, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(m, MF_STRING, i + 1, wide(name).as_ptr());
+        }
+        let mut p = POINT::default();
+        GetCursorPos(&mut p);
+        SetForegroundWindow(h);
+        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, null());
+        DestroyMenu(m);
+        PostMessageW(h, WM_NULL, 0, 0);
+        match id {
+            1 => Some(Action::Show),
+            2 => Some(Action::Notes),
+            3 => Some(Action::History),
+            4 => Some(Action::Settings),
+            5 => Some(Action::Quit),
+            _ => None,
+        }
+    }
+}
+struct Hook {
+    tx: async_channel::Sender<Action>,
+    taskbar: u32,
+    installed: std::cell::Cell<bool>,
+}
+impl Hook {
+    fn ensure_icon(&self, h: HWND) -> bool {
+        let actions = if self.installed.get() {
+            [NIM_MODIFY, NIM_ADD]
+        } else {
+            [NIM_ADD, NIM_MODIFY]
+        };
+        let ok = actions.into_iter().any(|action| notify(h, action));
+        self.installed.set(ok);
+        ok
+    }
+}
+pub struct Tray {
+    h: HWND,
+    hook: Box<Hook>,
+    attached: bool,
+}
+impl Tray {
+    pub fn new(h: HWND) -> (Self, async_channel::Receiver<Action>) {
+        let (tx, rx) = async_channel::unbounded();
+        let hook = Box::new(Hook {
+            tx,
+            taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            installed: false.into(),
+        });
+        let attached =
+            unsafe { SetWindowSubclass(h, Some(proc), SUB, (&*hook as *const Hook) as usize) != 0 };
+        if attached && !isolated() {
+            unsafe {
+                SetPropW(h, wide(PROP).as_ptr(), h);
+            }
+        }
+        (Self { h, hook, attached }, rx)
+    }
+    pub fn restore(&self) {
+        show(self.h)
+    }
+    pub fn install(&self) -> bool {
+        #[cfg(test)]
+        super::smoke::TRAY_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.attached && !isolated() && self.hook.ensure_icon(self.h)
+    }
+    pub fn hide(&self) -> bool {
+        if !self.install() {
+            return false;
+        }
+        unsafe {
+            ShowWindow(self.h, SW_HIDE);
+            IsWindowVisible(self.h) == 0
+        }
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            if self.hook.installed.replace(false) {
+                notify(self.h, NIM_DELETE);
+            }
+            if self.attached && IsWindow(self.h) != 0 {
+                RemovePropW(self.h, wide(PROP).as_ptr());
+                RemoveWindowSubclass(self.h, Some(proc), SUB);
+            }
+        }
+    }
+}
+unsafe extern "system" fn proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        // SetWindowSubclass and Drop run on this same thread. Do not hold the
+        // reference across TrackPopupMenu, which may process nested messages.
+        let hook = &*(data as *const Hook);
+        if msg == EVENT || msg == REOPEN {
+            let tx = hook.tx.clone();
+            let cmd = if msg == REOPEN {
+                Some(Action::Show)
+            } else {
+                match lp as u32 {
+                    WM_LBUTTONUP => Some(Action::Show),
+                    WM_RBUTTONUP => menu(h),
+                    _ => None,
+                }
+            };
+            if let Some(cmd) = cmd {
+                let _ = tx.try_send(cmd);
+            }
+            return 0;
+        }
+        if msg != 0 && msg == hook.taskbar && !isolated() {
+            hook.installed.set(false);
+            if !hook.ensure_icon(h) && IsWindowVisible(h) == 0 {
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+        if msg == WM_NCDESTROY {
+            if hook.installed.replace(false) {
+                notify(h, NIM_DELETE);
+            }
+            RemovePropW(h, wide(PROP).as_ptr());
+            RemoveWindowSubclass(h, Some(proc), SUB);
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}

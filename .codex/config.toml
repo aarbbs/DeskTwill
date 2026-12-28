@@ -1,0 +1,7 @@
+# Project-local. The server starts on a private Win32 desktop. The fixture is
+# built and opened only on the first tools/call of a connection.
+[mcp_servers.desktwill_gpui]
+command = "powershell.exe"
+args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", 'scripts\check-launch.ps1', "-McpStdio"]
+startup_timeout_sec = 180
+tool_timeout_sec = 300

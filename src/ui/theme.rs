@@ -1,0 +1,331 @@
+//! Application chrome only. Capture, annotation and recording colors are independent.
+use gpui::{
+    App, Context, Div, Global, Render, Stateful, Window, WindowAppearance, div, prelude::*, px, rgb,
+};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Preference {
+    fn read(path: &Path) -> Self {
+        match fs::read_to_string(path).unwrap_or_default().trim() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
+        }
+    }
+
+    fn save(self, path: &Path) -> io::Result<()> {
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(match self {
+            Self::System => b"system",
+            Self::Dark => b"dark",
+            Self::Light => b"light",
+        })?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn resolve(self, system: WindowAppearance) -> &'static Palette {
+        let dark = match self {
+            Self::System => matches!(
+                system,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            Self::Light => false,
+            Self::Dark => true,
+        };
+        if dark { &DARK } else { &LIGHT }
+    }
+}
+
+pub struct Theme {
+    pub preference: Preference,
+    system: WindowAppearance,
+    path: Option<PathBuf>,
+}
+impl Global for Theme {}
+
+impl Theme {
+    pub fn init(cx: &mut App, path: Option<PathBuf>) {
+        cx.set_global(Self {
+            preference: path.as_deref().map(Preference::read).unwrap_or_default(),
+            system: cx.window_appearance(),
+            path,
+        });
+    }
+
+    pub fn select(preference: Preference, cx: &mut App) -> io::Result<()> {
+        cx.global_mut::<Self>().preference = preference;
+        cx.refresh_windows();
+        let path = cx
+            .global::<Self>()
+            .path
+            .as_deref()
+            .ok_or(io::ErrorKind::NotFound)?;
+        preference.save(path)
+    }
+
+    // GPUI receives Windows' ImmersiveColorSet broadcasts per window. A hidden
+    // launcher and a newly opened popup must agree even after an OS change.
+    pub fn watch(window: &Window, cx: &mut App) {
+        fn sync(window: &Window, cx: &mut App) {
+            let system = window.appearance();
+            if cx.global::<Theme>().system != system {
+                let theme = cx.global_mut::<Theme>();
+                theme.system = system;
+                if theme.preference == Preference::System {
+                    cx.refresh_windows();
+                }
+            }
+        }
+        sync(window, cx);
+        window
+            .observe_window_appearance(|w, cx| sync(w, cx))
+            .detach();
+    }
+}
+
+pub fn palette(cx: &App) -> &'static Palette {
+    let theme = cx.global::<Theme>();
+    theme.preference.resolve(theme.system)
+}
+
+#[derive(Clone, Copy)]
+pub struct Button {
+    pub fg: u32,
+    fill: Option<u32>,
+    feedback: Option<(u32, u32)>,
+}
+
+impl Button {
+    pub fn unfilled(self) -> Self {
+        Self { fill: None, ..self }
+    }
+
+    const fn filled(fg: u32, fill: u32, hover: u32, pressed: u32) -> Self {
+        Self {
+            fg,
+            fill: Some(fill),
+            feedback: Some((hover, pressed)),
+        }
+    }
+    const fn plain(fg: u32, hover: u32, pressed: u32) -> Self {
+        Self {
+            fg,
+            fill: None,
+            feedback: Some((hover, pressed)),
+        }
+    }
+    const fn disabled(fg: u32, fill: u32) -> Self {
+        Self {
+            fg,
+            fill: Some(fill),
+            feedback: None,
+        }
+    }
+}
+
+pub trait ButtonStyle {
+    fn button(self, style: Button) -> Self;
+}
+
+impl ButtonStyle for Stateful<Div> {
+    fn button(self, style: Button) -> Self {
+        let button = self
+            .role(gpui::Role::Button)
+            .text_color(rgb(style.fg))
+            .when_some(style.fill, |s, fill| s.bg(rgb(fill)));
+        match style.feedback {
+            Some((hover, pressed)) => button
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(hover)))
+                .active(|s| s.bg(rgb(pressed))),
+            None => button.cursor_default(),
+        }
+    }
+}
+
+pub struct Palette {
+    pub base: u32,
+    pub panel: u32,
+    pub stage: u32,
+    pub line: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub success: u32,
+    pub success_bg: u32,
+    pub warning: u32,
+    pub warning_bg: u32,
+    pub error: u32,
+    pub error_bg: u32,
+    pub primary: Button,
+    pub secondary: Button,
+    pub quiet: Button,
+    pub selected: Button,
+    pub danger: Button,
+    pub dismiss: Button,
+    pub disabled: Button,
+}
+
+pub fn bgra(color: u32) -> [u8; 4] {
+    (0xff000000 | color).to_le_bytes()
+}
+
+const LIGHT: Palette = Palette {
+    base: 0xf6f7fb,
+    panel: 0xffffff,
+    stage: 0xe9ecf3,
+    line: 0xdfe3ed,
+    text: 0x161b30,
+    muted: 0x58647a,
+    accent: 0x4946ce,
+    success: 0x04745f,
+    success_bg: 0xe1f6ef,
+    warning: 0x8a480e,
+    warning_bg: 0xffefd9,
+    error: 0xb3213e,
+    error_bg: 0xffe6ea,
+    primary: Button::filled(0xffffff, 0x514bdc, 0x443ec6, 0x3932ab),
+    secondary: Button::filled(0x272e47, 0xeff1f7, 0xe4e7f2, 0xd7daea),
+    quiet: Button::plain(0x303853, 0xe9ebf5, 0xdce0ef),
+    selected: Button::filled(0x3935ae, 0xe7e8ff, 0xdbdfff, 0xcdd2fa),
+    danger: Button::filled(0xffffff, 0xbf2946, 0xa8203b, 0x8d1831),
+    dismiss: Button::plain(0x832039, 0xffe4e9, 0xffcdd7),
+    disabled: Button::disabled(0x81899d, 0xf1f3f8),
+};
+
+const DARK: Palette = Palette {
+    base: 0x13151e,
+    panel: 0x202432,
+    stage: 0x0d0f18,
+    line: 0x383e51,
+    text: 0xf2f3fb,
+    muted: 0xb4bcd1,
+    accent: 0xadafff,
+    success: 0x79e1b7,
+    success_bg: 0x193c36,
+    warning: 0xffc181,
+    warning_bg: 0x483322,
+    error: 0xff96aa,
+    error_bg: 0x4b2432,
+    primary: Button::filled(0x17173e, 0xafb2ff, 0xc3c6ff, 0x979bff),
+    secondary: Button::filled(0xebeefb, 0x323647, 0x40455c, 0x4b5066),
+    quiet: Button::plain(0xdce1f0, 0x3a4055, 0x494f66),
+    selected: Button::filled(0xe3e5ff, 0x383c70, 0x434882, 0x50548f),
+    danger: Button::filled(0x3b0c19, 0xff889e, 0xffa2b3, 0xf26e89),
+    dismiss: Button::plain(0xff9eb1, 0x512638, 0x692b40),
+    disabled: Button::disabled(0x81889e, 0x2b2f3e),
+};
+
+pub struct Tip(pub &'static str);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .rounded(px(7.))
+            .px(px(10.))
+            .py(px(6.))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.line))
+            .font(super::ui_font())
+            .line_height(px(20.))
+            .text_size(px(13.))
+            .text_color(rgb(p.text))
+            .shadow_md()
+            .child(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_changes_only_affect_automatic_mode() {
+        use WindowAppearance::*;
+        for (system, expected) in [
+            (Light, LIGHT.base),
+            (Dark, DARK.base),
+            (VibrantDark, DARK.base),
+            (VibrantLight, LIGHT.base),
+        ] {
+            assert_eq!(Preference::System.resolve(system).base, expected);
+            assert_eq!(Preference::Light.resolve(system).base, LIGHT.base);
+            assert_eq!(Preference::Dark.resolve(system).base, DARK.base);
+        }
+    }
+
+    #[test]
+    fn preferences_round_trip_and_unknown_values_follow_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("DeskTwill").join("theme.txt");
+        assert_eq!(Preference::read(&path), Preference::System);
+        for choice in [Preference::Dark, Preference::Light, Preference::System] {
+            choice.save(&path).unwrap();
+            assert_eq!(Preference::read(&path), choice);
+        }
+        fs::write(&path, "unknown").unwrap();
+        assert_eq!(Preference::read(&path), Preference::System);
+    }
+
+    fn luminance(color: u32) -> f64 {
+        let linear = |byte: u8| {
+            let c = f64::from(byte) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [b, g, r, _] = color.to_le_bytes();
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    #[test]
+    fn button_and_status_text_contrast_in_both_themes() {
+        let readable = |fg, bg| {
+            let (x, y) = (luminance(fg), luminance(bg));
+            let contrast = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+            assert!(contrast >= 4.5, "{fg:06x} on {bg:06x}: {contrast:.2}");
+        };
+        for p in [&LIGHT, &DARK] {
+            for button in [
+                p.primary,
+                p.secondary,
+                p.selected,
+                p.danger,
+                p.quiet,
+                p.dismiss,
+            ] {
+                let (hover, pressed) = button.feedback.unwrap();
+                for bg in [button.fill.unwrap_or(p.panel), hover, pressed] {
+                    readable(button.fg, bg);
+                }
+                assert_ne!(hover, pressed);
+            }
+            assert!(p.disabled.feedback.is_none());
+            for fg in [p.text, p.muted, p.accent, p.warning, p.error] {
+                readable(fg, p.panel);
+                readable(fg, p.base);
+            }
+            readable(p.success, p.success_bg);
+            readable(p.warning, p.warning_bg);
+            readable(p.error, p.error_bg);
+        }
+    }
+}

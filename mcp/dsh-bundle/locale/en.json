@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DeskTwill GPUI preview tools",
+    "description": "Connects the project-local gpui-mcp server over stdio so agents can inspect and drive DeskTwill's GPUI fixture on an isolated Windows test desktop. Tools list and drive the fixture window, read its UI tree, send pointer and keyboard input, and render previews. The fixture is built and launched only on the first tool call; this bundle is for DeskTwill development and needs the repository at its configured path."
+  }
+}

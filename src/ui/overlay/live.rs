@@ -1,0 +1,958 @@
+//! Only an explicit Start reaches this worker. The overlay stays hidden until
+//! capture and encoding have stopped, even on errors or cancellation.
+mod long;
+use super::*;
+use crate::{
+    border::Border,
+    demo::{self, Effects, Options},
+    frame::Bitmap,
+    mic::{CANCEL, Controls, PAUSE, RUN, STOP, Track},
+    scroll::{Step, Stitch},
+    video::{Encoder, FPS, Recording},
+};
+use anyhow::Result;
+use gpui::{WindowControlArea, WindowKind, WindowOptions};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+/// Closing the hidden parent must also stop an in-flight worker.
+pub(super) struct Session(Arc<Controls>);
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.set(CANCEL);
+    }
+}
+
+enum Captured {
+    Video(Recording),
+    Long(Bitmap, bool),
+}
+
+#[derive(Default)]
+struct Progress {
+    layers: Vec<demo::Layer>,
+    epoch: u64,
+    generation: u64,
+    health: capture::Status,
+    status: String,
+    guide: &'static str,
+    growth: u32,
+    thumbnail: Option<Bitmap>,
+}
+struct Panel {
+    mounted: Instant,
+    keys: bool,
+    health: capture::Status,
+    hud: demo::hud::Hud,
+    fault: bool,
+    focus_denied: bool,
+    video: bool,
+    scroll: Option<Arc<long::Scroll>>,
+    actions: async_channel::Sender<Action>,
+    retry: Option<String>,
+    guide: &'static str,
+    growth: u32,
+    signal: Arc<Controls>,
+    progress: String,
+    mic: bool,
+    preview: Option<Arc<RenderImage>>,
+    focus: FocusHandle,
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.signal.set(CANCEL);
+    }
+}
+
+impl Panel {
+    fn finish_scroll(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.signal.state() != RUN && self.retry.is_none() {
+            return;
+        }
+        self.retry = None;
+        self.signal.set(if action == Action::Cancel {
+            CANCEL
+        } else {
+            STOP
+        });
+        self.progress = match action {
+            Action::Copy => "正在复制…",
+            Action::Save => "正在保存…",
+            Action::Cancel => "正在取消…",
+        }
+        .into();
+        let _ = self.actions.try_send(action);
+        cx.notify();
+    }
+
+    fn stop_video(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.signal.state(), RUN | PAUSE) {
+            return;
+        }
+        self.hud.clear();
+        self.signal.set(STOP);
+        self.progress = "正在完成…".into();
+        cx.notify();
+    }
+}
+impl Render for Panel {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let running = matches!(self.signal.state(), RUN | PAUSE);
+        let action = |label: &'static str, action: Option<Action>| {
+            let finish = action == Some(Action::Copy);
+            let enabled = running || self.retry.is_some();
+            let style = if !enabled {
+                p.disabled
+            } else if self.video {
+                p.danger
+            } else if finish {
+                p.primary
+            } else {
+                p.secondary
+            };
+            div()
+                .id(label)
+                .aria_label(label)
+                .h(px(33.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .text_size(px(14.))
+                .button(style)
+                .when(finish, |s| {
+                    s.gap(px(5.))
+                        .child(icon(Icon::Copy, 16., style.fg))
+                        .tooltip(|_, cx| cx.new(|_| Tip("复制整张长图到剪贴板")).into())
+                })
+                .when(action == Some(Action::Save), |s| {
+                    s.child(icon(Icon::Save, 17., style.fg))
+                        .tooltip(|_, cx| cx.new(|_| Tip("另存为 PNG")).into())
+                })
+                .when(action != Some(Action::Save), |s| s.child(label))
+                .on_click(cx.listener(move |this, _, _w, cx| {
+                    #[cfg(all(test, feature = "visual-tests"))]
+                    if matches!(action, None | Some(Action::Copy)) {
+                        _w.render_to_image()
+                            .unwrap()
+                            .save(if super::super::smoke::starting_restricted() {
+                                ".local/previews/restricted-live.png"
+                            } else if this.video {
+                                ".local/previews/microphone-off.png"
+                            } else {
+                                ".local/previews/scroll-panel.png"
+                            })
+                            .unwrap();
+                    }
+                    if let Some(action) = action {
+                        this.finish_scroll(action, cx)
+                    } else {
+                        this.stop_video(cx)
+                    }
+                }))
+        };
+        let paused = self.signal.state() == PAUSE;
+        let off = self.signal.disabled.load(Ordering::SeqCst);
+        let enabled = self.signal.unmuted.load(Ordering::SeqCst);
+        let age = (self.mounted.elapsed().as_secs_f32() / 0.16).min(1.);
+        if age < 1. {
+            w.request_animation_frame()
+        }
+        let mut view = div()
+            .opacity(0.6 + 0.4 * age)
+            .size_full()
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.text))
+            .font(ui_font())
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .flex()
+            .flex_col()
+            .px(px(12.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(
+                |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                    "escape" if this.video => this.stop_video(cx),
+                    "escape" => this.finish_scroll(Action::Cancel, cx),
+                    "enter" if !this.video && !e.is_held => this.finish_scroll(Action::Copy, cx),
+                    _ => {}
+                },
+            ))
+            .child(
+                div()
+                    .h(px(53.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(div().size(px(9.)).rounded_full().bg(rgb(if paused {
+                                p.warning
+                            } else if self.video {
+                                p.error
+                            } else {
+                                p.success
+                            })))
+                            .child(self.progress.clone()),
+                    )
+                    .when(self.video, |v| {
+                        v.child(
+                            div()
+                                .id("pause")
+                                .text_size(px(14.))
+                                .button(if running { p.secondary } else { p.disabled })
+                                .rounded(px(8.))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .child(if paused { "继续" } else { "暂停" })
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    let v = this.signal.state();
+                                    #[cfg(test)]
+                                    super::super::smoke::observed(if v == PAUSE { 2 } else { 1 });
+                                    #[cfg(all(test, feature = "visual-tests"))]
+                                    if v == PAUSE {
+                                        _w.render_to_image()
+                                            .unwrap()
+                                            .save(".local/previews/paused.png")
+                                            .unwrap();
+                                    }
+                                    if matches!(v, RUN | PAUSE) {
+                                        this.hud.clear();
+                                        this.signal.set(if v == PAUSE { RUN } else { PAUSE });
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!self.video, |s| {
+                        s.child(action("取消", Some(Action::Cancel)))
+                            .child(action("另存为 PNG", Some(Action::Save)))
+                    })
+                    .when(
+                        self.video && self.keys && !self.signal.key_off.load(Ordering::SeqCst),
+                        |s| {
+                            let active = self.signal.pad.active();
+                            let style =
+                                if paused || !running || self.health != capture::Status::Clear {
+                                    p.disabled
+                                } else if active {
+                                    p.selected
+                                } else {
+                                    p.secondary
+                                };
+                            s.child(
+                                div()
+                                    .id("demo")
+                                    .px(px(10.))
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .rounded(px(9.))
+                                    .button(style)
+                                    .child(icon(Icon::Keys, 17., style.fg))
+                                    .child(if active { "示键中" } else { "按键台" })
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if this.signal.state() == RUN
+                                            && this.health == capture::Status::Clear
+                                        {
+                                            this.focus_denied =
+                                                !this.signal.pad.activate(native::hwnd(w));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+                    .child(if self.video {
+                        action("停止", None)
+                    } else {
+                        action("复制", Some(Action::Copy))
+                    }),
+            );
+        if self.video {
+            let message = self.signal.label();
+            let label = if !self.mic || off {
+                "麦克风已关闭"
+            } else if paused {
+                "暂停中 · 麦克风已释放"
+            } else if enabled {
+                if message.is_empty() {
+                    "麦克风连接中"
+                } else {
+                    message
+                }
+            } else if message.is_empty() {
+                "麦克风已静音"
+            } else {
+                message
+            };
+            let button = |label: &'static str, style| {
+                div()
+                    .id(label)
+                    .button(style)
+                    .rounded(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(label)
+            };
+            view = view.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .h(px(39.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(icon(
+                                Icon::Mic,
+                                16.,
+                                if enabled && !off && !paused {
+                                    p.success
+                                } else {
+                                    p.muted
+                                },
+                            ))
+                            .text_size(px(13.))
+                            .text_color(rgb(if enabled && !paused && !off {
+                                p.success
+                            } else {
+                                p.muted
+                            }))
+                            .child(if self.health != capture::Status::Clear {
+                                self.health.label()
+                            } else if self.focus_denied
+                                && !self.signal.key_off.load(Ordering::SeqCst)
+                            {
+                                "请再点按键台获取焦点"
+                            } else if self.fault {
+                                "浮层不可用"
+                            } else {
+                                label
+                            }),
+                    )
+                    .when(
+                        running && self.keys && !self.signal.key_off.load(Ordering::SeqCst),
+                        |s| {
+                            s.child(button("关示键", p.quiet).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.signal.key_off.store(true, Ordering::SeqCst);
+                                    #[cfg(test)]
+                                    super::super::smoke::observed(32);
+                                    this.signal.pad.clear();
+                                    this.hud.clear();
+                                    cx.notify();
+                                },
+                            )))
+                        },
+                    )
+                    .when(running && self.mic && !off, |s| {
+                        s.when(!paused, |s| {
+                            s.child(
+                                button(if enabled { "静音" } else { "开启" }, p.quiet).on_click(
+                                    cx.listener(|this, _, _w, cx| {
+                                        let _was_live =
+                                            this.signal.unmuted.fetch_xor(true, Ordering::SeqCst);
+                                        #[cfg(test)]
+                                        super::super::smoke::observed(if _was_live {
+                                            4
+                                        } else {
+                                            8
+                                        });
+                                        #[cfg(all(test, feature = "visual-tests"))]
+                                        if _was_live {
+                                            _w.render_to_image()
+                                                .unwrap()
+                                                .save(".local/previews/recording-panel.png")
+                                                .unwrap();
+                                        }
+                                        *this.signal.message.lock().unwrap() = "";
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            button("停用", p.dismiss).on_click(cx.listener(|this, _, _, cx| {
+                                this.signal.disabled.store(true, Ordering::SeqCst);
+                                #[cfg(test)]
+                                super::super::smoke::observed(16);
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            );
+        }
+        if let Some(scroll) = &self.scroll {
+            let automatic = scroll.automatic() && running;
+            let guide = self.retry.as_deref().unwrap_or(if !running {
+                "正在处理长图"
+            } else if !self.guide.is_empty() {
+                self.guide
+            } else if automatic {
+                "自动向下滚动中"
+            } else {
+                "将鼠标移入框内向下滚动"
+            });
+            view = view.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt(px(11.))
+                    .h(px(122.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(108.))
+                            .h_full()
+                            .rounded(px(6.))
+                            .bg(rgb(p.stage))
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .overflow_hidden()
+                            .when_some(self.preview.clone(), |s, image| {
+                                let size = image.size(0);
+                                let k =
+                                    (104. / size.width.0 as f32).min(106. / size.height.0 as f32);
+                                s.child(
+                                    img(image)
+                                        .w(px(size.width.0 as f32 * k))
+                                        .h(px(size.height.0 as f32 * k))
+                                        .object_fit(ObjectFit::Fill),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(p.muted))
+                            .text_size(px(13.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.text))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if !running {
+                                        "已停止采集".into()
+                                    } else if self.growth == 0 {
+                                        "等待页面滚动".into()
+                                    } else {
+                                        format!("已拼接  +{} px", self.growth)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(
+                                        if self.guide.is_empty() && self.retry.is_none() {
+                                            p.success
+                                        } else {
+                                            p.warning
+                                        },
+                                    ))
+                                    .child(guide.to_owned()),
+                            )
+                            .when(running, |s| {
+                                s.child(
+                                    div()
+                                        .id("toggle-scroll")
+                                        .rounded(px(7.))
+                                        .h(px(32.))
+                                        .button(if running { p.secondary } else { p.disabled })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .child(icon(
+                                            if automatic { Icon::Pause } else { Icon::Play },
+                                            16.,
+                                            if running { p.success } else { p.disabled.fg },
+                                        ))
+                                        .child(if automatic {
+                                            "暂停并切回手动"
+                                        } else {
+                                            "自动滚动"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.signal.state() == RUN
+                                                && let Some(scroll) = &this.scroll
+                                            {
+                                                scroll.toggle();
+                                                this.guide = "";
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+        }
+        view
+    }
+}
+
+fn capture_frame(guard: &mut capture::Guard, area: Rect, video: bool, n: u32) -> capture::Frame {
+    #[cfg(not(test))]
+    {
+        let _ = (video, n);
+        guard.desktop(area)
+    }
+    #[cfg(test)]
+    {
+        use crate::frame::Surface;
+        let offset = if video { (n * 5) % 400 } else { n.min(5) * 80 };
+        let windows = || {
+            let rect = match n {
+                _ if video && super::super::smoke::starting_restricted() => area,
+                6..=10 => Rect::new(area.x + 120, area.y, area.right + 80, area.bottom),
+                11..=13 => area,
+                14..=18 => Rect::new(area.x - 160, area.y, area.right - 130, area.bottom),
+                22..=24 => area,
+                _ => Rect::new(area.right, area.y, area.right + 160, area.bottom),
+            };
+            Ok(Scene::new(
+                area,
+                vec![area],
+                vec![Surface {
+                    rect,
+                    exclusion: video.then_some(1),
+                    opaque: true,
+                    ..Default::default()
+                }],
+            ))
+        };
+        guard.grab(area, windows, || {
+            anyhow::ensure!(!video || n != 28, "synthetic GDI error");
+            crate::ui::sample::viewport(area.width() as u32, area.height() as u32, offset)
+        })
+    }
+}
+
+fn record(
+    area: Rect,
+    signal: Arc<Controls>,
+    events: async_channel::Sender<Progress>,
+    options: Options,
+    known: Vec<usize>,
+) -> Result<Option<Captured>> {
+    let mut enc = Encoder::start(area.width() as u32, area.height() as u32)?;
+    let start = Instant::now();
+    signal.start_clock();
+    let mut effects = Effects::default();
+    let track = if options.microphone {
+        Some(Track::start(signal.clone(), start)?)
+    } else {
+        None
+    };
+    let mut guard = capture::Guard::with_known(known);
+    let mut summary = [0u32; 6];
+    let mut last_generation = signal.generation.load(Ordering::SeqCst);
+    let mut still = None;
+    let mut n = 0;
+    let mut encoded = 0;
+    let period = Duration::from_secs_f64(1. / FPS as f64);
+    while matches!(signal.state(), RUN | PAUSE) && !events.is_closed() {
+        let tick = Instant::now();
+        let generation = signal.generation.load(Ordering::SeqCst);
+        if generation != last_generation {
+            effects.reset_after_gap();
+            last_generation = generation;
+        }
+        if signal.state() == PAUSE {
+            effects.reset_after_gap();
+            let _ = events.force_send(Progress {
+                status: format!(
+                    "已暂停  {:02}:{:02}",
+                    encoded / FPS / 60,
+                    encoded / FPS % 60
+                ),
+                ..Default::default()
+            });
+            std::thread::sleep(Duration::from_millis(40));
+
+            continue;
+        }
+        let capture::Frame {
+            image: mut frame,
+            status: health,
+        } = capture_frame(&mut guard, area, true, n);
+        if health != capture::Status::Clear {
+            signal.pad.clear();
+            effects.reset_after_gap();
+        }
+        if signal.state() != RUN {
+            continue;
+        }
+        let mut layers = Vec::new();
+        let mut epoch = signal.pad.epoch();
+        if health == capture::Status::Clear && (options.pointer || options.clicks || options.keys) {
+            let ms = signal.elapsed().as_millis() as u64;
+            let mouse = demo::sample(area, options);
+            #[cfg(test)]
+            let mouse = if (29..=31).contains(&n) {
+                demo::Mouse {
+                    buttons: [false; 2],
+                    ..mouse
+                }
+            } else {
+                mouse
+            };
+            effects.mouse(mouse, ms);
+            let keys = signal.pad.snapshot();
+            #[cfg(test)]
+            let keys = if options.keys && !signal.key_off.load(Ordering::SeqCst) && n < 6 {
+                demo::pad::Keys {
+                    epoch: signal.pad.epoch(),
+                    ..demo::pad::synthetic_chord()
+                }
+            } else {
+                keys
+            };
+            if !keys.caps.is_empty() {
+                epoch = keys.epoch
+            }
+            layers = effects.layers(frame.width, frame.height, options, &keys, ms);
+            if epoch != signal.pad.epoch() {
+                layers.clear()
+            }
+            for layer in &layers {
+                layer.blend(&mut frame);
+            }
+            if options.pointer {
+                effects.pointer(&mut frame)
+            }
+        }
+        if signal.generation.load(Ordering::SeqCst) != generation {
+            effects.reset_after_gap();
+            continue;
+        }
+        n += 1;
+        let elapsed = signal.elapsed();
+        let status = {
+            let target = (elapsed.as_secs_f64() * FPS as f64) as u32 + 1;
+            if still.is_none() {
+                still = Some(frame.clone())
+            }
+            while encoded < target && signal.state() == RUN {
+                enc.push(&frame)?;
+                summary[health as usize] += 1;
+                encoded += 1;
+            }
+            let secs = elapsed.as_secs();
+            format!("录制中   {:02}:{:02}", secs / 60, secs % 60)
+        };
+        let _ = events.force_send(Progress {
+            status,
+            layers,
+            epoch,
+            generation,
+            health,
+            ..Default::default()
+        });
+        if elapsed.as_secs() >= 1800 {
+            break;
+        }
+        while tick.elapsed() < period {
+            let watch = options.clicks && health == capture::Status::Clear && signal.state() == RUN;
+            let wait = period.saturating_sub(tick.elapsed());
+            std::thread::sleep(if watch {
+                wait.min(Duration::from_millis(6))
+            } else {
+                wait
+            });
+            if watch && signal.state() == RUN {
+                effects.mouse(
+                    demo::sample(area, options),
+                    signal.elapsed().as_millis() as u64,
+                );
+            }
+        }
+    }
+    if signal.state() == CANCEL || events.is_closed() {
+        return Ok(None);
+    }
+    let audio = track.map(|t| t.finish(encoded)).transpose();
+    if encoded == 0 {
+        summary[capture::Status::Transfer as usize] = 1;
+        enc.push(&capture::Frame::hold(area, capture::Status::Transfer).image)?;
+    }
+    let mut rec = enc.finish()?;
+    rec.poster = still;
+    rec.report = ["传输", "局部未录", "受限", "移动", "范围异常", "抓帧失败"]
+        .into_iter()
+        .zip(summary)
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    if summary[0] == 0 && summary[1] == 0 {
+        rec.report = format!("无可用画面  ·  {}", rec.report);
+    }
+    if options.microphone {
+        match audio {
+            Ok(Some(Some(pcm))) => {
+                if rec.attach(pcm).is_err() {
+                    rec.warning = Some("音轨合并失败，仅保留画面");
+                }
+            }
+            _ => rec.warning = Some("未获得麦克风数据，仅保留画面"),
+        }
+    }
+    rec.review();
+    #[cfg(test)]
+    if rec.frames > 20 {
+        assert!(rec.poster.is_some());
+    }
+    #[cfg(test)]
+    if super::super::smoke::starting_restricted() {
+        assert!(rec.report.contains("受限"));
+        assert!(!rec.report.contains("传输"));
+        println!("Started and stopped under full exclusion: {}", rec.report);
+    }
+    Ok(Some(Captured::Video(rec)))
+}
+
+impl Overlay {
+    pub(super) fn start_live(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_capture(false, w, cx)
+    }
+
+    pub(super) fn start_capture(
+        &mut self,
+        automatic: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(area) = self.selection.chosen else {
+            return;
+        };
+        let video = self.mode == Mode::Video;
+        if self.busy || (!video && self.snap.scene.blocked(area)) {
+            return;
+        }
+        if !video && (area.width() < 40 || area.height() < 60) {
+            self.error = Some("滚动截图区域至少需要 40 × 60 px".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(all(test, feature = "visual-tests"))]
+        if !video {
+            w.render_to_image()
+                .unwrap()
+                .save(".local/previews/long-selection.png")
+                .unwrap();
+        } else {
+            w.render_to_image()
+                .unwrap()
+                .save(if self.snap.scene.blocked(area) {
+                    ".local/previews/restricted-start.png"
+                } else if self.recording.microphone {
+                    ".local/previews/modes.png"
+                } else {
+                    ".local/previews/modes-default.png"
+                })
+                .unwrap();
+        }
+        self.busy = true;
+        let options = self.recording;
+        // Consent applies to one recording, including when returning from review.
+        if video {
+            self.recording = crate::demo::Options {
+                pointer: self.prefs.pointer,
+                ..Default::default()
+            };
+            self.studio.reset();
+        }
+        let scale = w.scale_factor();
+        let signal = Arc::new(Controls::default());
+        signal.unmuted.store(options.microphone, Ordering::SeqCst);
+        self.live_session = Some(Session(signal.clone()));
+        let monitor = self.snap.scene.monitor(self.anchor);
+        let hwnd = native::hwnd(w);
+        let overlay_bounds = self.snap.scene.desktop;
+        let known = self.snap.scene.exclusions().collect();
+        let services = self.services;
+        self.error = None;
+        cx.spawn_in(w, async move |view, cx| {
+            native::remove_escape(hwnd);
+            let mut published = None;
+            let result = async {
+                let hidden = native::Hidden::hide(hwnd)?;
+                let scroll = (!video).then(|| Arc::new(long::Scroll::new(area, automatic)));
+                let panel_scroll = scroll.clone();
+                let border = Border::show(area, scale, video)?;
+                let button = signal.clone();
+                let (actions, requests) = async_channel::bounded(1);
+                let panel = cx
+                    .update(|_, cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                titlebar: super::super::title("DeskTwill · 采集中"),
+                                kind: WindowKind::PopUp,
+                                show: false,
+                                focus: false,
+                                is_resizable: false,
+                                is_minimizable: false,
+                                ..Default::default()
+                            },
+                            move |w, cx| {
+                                cx.new(|cx| {
+                                    #[cfg(test)]
+                                    services.observe(w, cx, "panel");
+                                    Theme::watch(w, cx);
+                                    let panel = cx.weak_entity();
+                                    w.on_window_should_close(cx, move |_, cx| {
+                                        if !video {
+                                            return true;
+                                        }
+                                        panel
+                                            .update(cx, |p: &mut Panel, cx| p.stop_video(cx))
+                                            .is_err()
+                                    });
+                                    let focus = cx.focus_handle();
+                                    w.focus(&focus, cx);
+                                    Panel {
+                                        mounted: Instant::now(),
+                                        keys: options.keys,
+                                        health: capture::Status::Clear,
+                                        hud: Default::default(),
+                                        fault: false,
+                                        focus_denied: false,
+                                        video,
+                                        scroll: panel_scroll,
+                                        actions,
+                                        retry: None,
+                                        guide: "",
+                                        growth: 0,
+                                        focus,
+                                        signal: button,
+                                        mic: options.microphone,
+                                        progress: "准备中…".into(),
+                                        preview: None,
+                                    }
+                                })
+                            },
+                        )
+                    })?
+                    .await?;
+                let handle = panel.update(cx, |_, w, _| native::hwnd(w))?;
+                let result = if let Err(e) = native::live_controls(handle, monitor, area, video) {
+                    Err(e)
+                } else {
+                    let (tx, rx) = async_channel::bounded(1);
+                    let mut paused = false;
+                    let control = signal.clone();
+                    let worker = cx.background_executor().spawn(async move {
+                        if let Some(scroll) = scroll {
+                            scroll.collect(area, signal, tx, known)
+                        } else {
+                            record(area, signal, tx, options, known)
+                        }
+                    });
+                    while let Ok(event) = rx.recv().await {
+                        if video && paused != (control.state() == PAUSE) {
+                            paused = !paused;
+                            if border.update(scale, paused).is_err() {
+                                control.set(STOP);
+                            }
+                        }
+                        if panel
+                            .update(cx, |p, w, cx| {
+                                if let Some(b) = event.thumbnail {
+                                    if let Some(old) = p.preview.take() {
+                                        let _ = w.drop_image(old);
+                                    }
+                                    p.preview = Some(render_bitmap(b));
+                                }
+                                p.health = event.health;
+                                if control.state() == RUN
+                                    && event.generation == control.generation.load(Ordering::SeqCst)
+                                    && event.epoch == control.pad.epoch()
+                                    && !p.fault
+                                {
+                                    if p.hud.show(area, &event.layers).is_err() {
+                                        p.fault = true;
+                                        p.hud.clear()
+                                    } else {
+                                        control.pad.attach_badge(p.hud.key_window(&event.layers));
+                                    }
+                                } else {
+                                    p.hud.clear()
+                                }
+                                if matches!(control.state(), RUN | PAUSE) {
+                                    p.progress = event.status;
+                                    p.guide = event.guide;
+                                    p.growth = event.growth;
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    match worker.await {
+                        Ok(Some(Captured::Video(rec))) => Ok(Some(Product::Video(rec))),
+                        Ok(Some(Captured::Long(image, limit))) => {
+                            published =
+                                long::publish(panel, requests, services, image, limit, cx).await;
+                            Ok(None)
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                };
+                let _ = panel.update(cx, |p, w, _| {
+                    p.hud.clear();
+                    native::remove_escape(native::hwnd(w));
+                    if let Some(old) = p.preview.take() {
+                        let _ = w.drop_image(old);
+                    }
+                    w.remove_window();
+                });
+                if published.is_some() {
+                    hidden.keep_hidden();
+                }
+                result
+            }
+            .await;
+            let _ = view.update_in(cx, |this, w, cx| {
+                this.live_session = None;
+                this.busy = false;
+                if let Some(message) = published {
+                    this.closing = true;
+                    let _ = this.done.try_send(Finish::Message(message));
+                    w.remove_window();
+                    return;
+                }
+                let _ = native::show_overlay(hwnd, overlay_bounds);
+                match result {
+                    Ok(Some(product)) => this.set_product(product),
+                    Ok(None) => this.error = None,
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

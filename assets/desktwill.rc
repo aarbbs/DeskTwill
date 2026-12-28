@@ -1,0 +1,22 @@
+1 ICON "desktwill.ico"
+1 VERSIONINFO
+FILEVERSION 0,7,0,0
+PRODUCTVERSION 0,7,0,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "DeskTwill"
+            VALUE "FileVersion", "0.7.0"
+            VALUE "ProductName", "DeskTwill"
+            VALUE "ProductVersion", "0.7.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

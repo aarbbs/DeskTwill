@@ -1,0 +1,13 @@
+- insert:
+    - id: mcp-server-desktwill-gpui
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: desktwill_gpui
+        transport: stdio
+        command: '{{ROOT}}\.local\mcp-dsh\DeskTwillTestHost.exe'
+        args:
+          - 'scripts\check-launch.ps1'
+          - '-McpStdio'
+        cwd: '{{ROOT}}'
+        startupTimeoutMs: 180000
+        toolCallTimeoutMs: 300000
