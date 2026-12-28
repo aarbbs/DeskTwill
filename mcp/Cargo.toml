@@ -26,6 +26,7 @@ winreg = "0.56"
 semver = "1"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
 serde_json = "1"

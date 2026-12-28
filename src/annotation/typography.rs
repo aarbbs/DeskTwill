@@ -71,6 +71,8 @@ impl FontDc {
 struct Line {
     range: Range<usize>,
     stops: Vec<(usize, i32)>,
+    // UTF-16 advances at mask resolution, only for spaced annotation text.
+    dx: Vec<i32>,
 }
 impl Line {
     fn x(&self, index: usize) -> i32 {
@@ -97,6 +99,12 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(at: Point, body: &str, font: i32) -> Result<Self> {
+        Self::measure(at, body, font, true)
+    }
+    pub(crate) fn plain(at: Point, body: &str, font: i32) -> Result<Self> {
+        Self::measure(at, body, font, false)
+    }
+    fn measure(at: Point, body: &str, font: i32, spaced: bool) -> Result<Self> {
         let ctx = FontDc::new(font)?;
         let mut lines = Vec::new();
         let mut offset = 0;
@@ -124,14 +132,30 @@ impl Layout {
             }
             let mut stops = vec![(offset, 0)];
             let mut units = 0;
+            let mut extra = 0;
+            let mut dx = if spaced {
+                advances
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             for (i, g) in s.grapheme_indices(true) {
                 units += g.encode_utf16().count();
-                stops.push((offset + i + g.len(), (advances[units] + 1) / SUPER));
+                if spaced {
+                    let gap = (crate::fonts::letter_spacing(g, font as f32) * SUPER as f32).round()
+                        as i32;
+                    dx[units - 1] += gap;
+                    extra += gap;
+                }
+                stops.push((offset + i + g.len(), (advances[units] + extra + 1) / SUPER));
             }
-            width = width.max((size.cx + 2) / SUPER + 2);
+            width = width.max((size.cx + extra + 2) / SUPER + 2);
             lines.push(Line {
                 range: offset..offset + s.len(),
                 stops,
+                dx,
             });
             offset += s.len() + 1;
         }
@@ -176,7 +200,8 @@ impl Layout {
     }
 }
 
-pub(crate) fn draw(
+// Keycaps and fixture images use normal text metrics. They aren't editors.
+pub(crate) fn sample_text(
     image: &mut Bitmap,
     area: Rect,
     at: Point,
@@ -184,7 +209,18 @@ pub(crate) fn draw(
     px: i32,
     color: u32,
 ) -> Result<()> {
-    let layout = Layout::new(at, body, px)?;
+    draw(image, area, body, px, color, Layout::plain(at, body, px)?)
+}
+
+pub(super) fn draw(
+    image: &mut Bitmap,
+    area: Rect,
+    body: &str,
+    px: i32,
+    color: u32,
+    layout: Layout,
+) -> Result<()> {
+    let at = Point::new(layout.bounds.x, layout.bounds.y);
     let Some(r) = layout.bounds.intersection(area) else {
         return Ok(());
     };
@@ -226,17 +262,41 @@ pub(crate) fn draw(
             }
             let wide: Vec<_> = body[line.range.clone()].encode_utf16().collect();
             ptr.cast::<u8>().write_bytes(0, len);
-            ensure!(
-                TextOutW(
-                    ctx.dc,
-                    (at.x - r.x) * SUPER,
-                    (top - from) * SUPER,
-                    wide.as_ptr(),
-                    wide.len() as i32
-                ) != 0
-                    && GdiFlush() != 0,
-                "无法绘制文字"
-            );
+            let y = (top - from) * SUPER;
+            let mut x = (at.x - r.x) * SUPER;
+            if line.dx.is_empty() {
+                ensure!(
+                    TextOutW(ctx.dc, x, y, wide.as_ptr(), wide.len() as i32) != 0,
+                    "无法绘制文字"
+                );
+            } else {
+                // ExtTextOutW accepts at most 8192 UTF-16 units per call.
+                // The buffer's 16 KiB limit can exceed this on long ASCII lines.
+                let mut start = 0;
+                while start < wide.len() && x < w {
+                    let mut end = (start + 8192).min(wide.len());
+                    if end < wide.len() && (0xdc00..=0xdfff).contains(&wide[end]) {
+                        end -= 1;
+                    }
+                    let dx = &line.dx[start..end];
+                    ensure!(
+                        ExtTextOutW(
+                            ctx.dc,
+                            x + SUPER,
+                            y,
+                            0,
+                            null_mut(),
+                            wide[start..end].as_ptr(),
+                            dx.len() as u32,
+                            dx.as_ptr()
+                        ) != 0,
+                        "无法绘制标注文字"
+                    );
+                    x += dx.iter().sum::<i32>();
+                    start = end;
+                }
+            }
+            ensure!(GdiFlush() != 0, "无法绘制文字");
             let mask = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
             for y in from..until {
                 let i =

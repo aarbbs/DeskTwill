@@ -112,10 +112,10 @@ impl Overlay {
             r.size.1,
             if r.audio { "含录音" } else { "无声" }
         );
-        let back = if self.discard {
-            "确认丢弃"
-        } else {
-            "返回重录"
+        let back = match self.discard {
+            Some(Exit::Close) => "丢弃并关闭",
+            Some(Exit::Back) => "确认丢弃",
+            None => "返回重录",
         };
         let hint = "空格播放或暂停  ·  ← → 跳转 5 秒";
         let mut root = div()
@@ -178,7 +178,7 @@ impl Overlay {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("录屏预览"),
                     )
-                    .when(width > 500., |s| {
+                    .when(width > 570., |s| {
                         s.child(
                             div()
                                 .text_size(px(13.))
@@ -196,8 +196,9 @@ impl Overlay {
             || report.contains("移动");
         let color = if issue { p.warning } else { p.muted };
         root = root.child(
-            card(x + width - 196., y + 14., 176., 36.)
+            card(x + width - 234., y + 14., 214., 36.)
                 .justify_end()
+                .gap(px(8.))
                 .child(
                     div()
                         .id("report")
@@ -219,7 +220,8 @@ impl Overlay {
                             "录制详情"
                         })
                         .tooltip(move |_, cx| cx.new(|_| TipReport(report.clone())).into()),
-                ),
+                )
+                .child(self.close_button(34., cx)),
         );
         let footer =
             card(x + 18., bottom, width - 36., 68.)
@@ -228,9 +230,15 @@ impl Overlay {
                     button(
                         back,
                         Icon::Back,
-                        if self.discard { p.danger } else { p.secondary },
+                        if self.discard.is_some() {
+                            p.danger
+                        } else {
+                            p.secondary
+                        },
                     )
-                    .on_click(cx.listener(|this, _, w, cx| this.back(w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.leave(this.discard.unwrap_or(Exit::Back), w, cx)
+                    })),
                 )
                 .child(
                     div()

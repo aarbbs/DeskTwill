@@ -2,7 +2,7 @@
 mod compose;
 pub mod text;
 mod typography;
-pub(crate) use typography::draw as sample_text;
+pub(crate) use typography::sample_text;
 
 pub use compose::{compose, patch, preview_bounds};
 pub use typography::Layout;
@@ -147,15 +147,6 @@ impl Editor {
             Some(b)
         } else {
             None
-        }
-    }
-    pub fn set_text_origin(&mut self, p: Point) {
-        if let Some(Mark {
-            shape: Shape::Text(origin, _),
-            ..
-        }) = &mut self.draft
-        {
-            *origin = p;
         }
     }
 

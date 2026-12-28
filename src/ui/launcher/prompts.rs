@@ -1,6 +1,7 @@
 use super::super::theme::Button;
 use super::*;
 use anyhow::{Result, ensure};
+use gpui::{AnimationExt, SpringAnimation, SpringConfig};
 
 #[derive(Clone, Copy)]
 pub(super) enum Prompt {
@@ -8,6 +9,7 @@ pub(super) enum Prompt {
         login: bool,
         record: bool,
         limit: i64,
+        remove: i64,
     },
     Close {
         remember: bool,
@@ -29,18 +31,33 @@ enum Choice {
 pub(super) fn toggle(on: bool, p: &Palette) -> Div {
     div()
         .flex()
+        .flex_none()
         .items_center()
-        .w(px(36.))
-        .h(px(20.))
+        .w(px(44.))
+        .h(px(24.))
         .px(px(3.))
         .rounded_full()
-        .bg(rgb(if on { p.accent } else { p.muted }))
-        .when(on, |x| x.justify_end())
+        .bg(rgb(if on { p.accent } else { p.stage }))
+        .border_1()
+        .border_color(rgb(if on { p.accent } else { p.muted }))
+        .group_hover("switch", |s| s.border_color(rgb(p.accent)))
         .child(
             div()
-                .size(px(14.))
+                .id("switch-thumb")
+                .size(px(16.))
                 .rounded_full()
-                .bg(rgb(if on { p.panel } else { p.base })),
+                .bg(rgb(if on { p.panel } else { p.muted }))
+                .shadow_sm()
+                .group_hover("switch", |s| s.bg(rgb(if on { p.panel } else { p.accent })))
+                .group_active("switch", |s| s.shadow(Vec::new()).opacity(0.82))
+                .relative()
+                .with_spring(
+                    "switch-position",
+                    SpringAnimation::new(SpringConfig::new(1600., 80., 1.))
+                        .to(px(if on { 20. } else { 0. }))
+                        .with_epsilon(0.2),
+                    |thumb, left| thumb.left(left),
+                ),
         )
 }
 pub(super) const LIMITS: [(i64, &str); 3] = [(25, "25 条"), (50, "50 条"), (100, "100 条")];
@@ -55,23 +72,20 @@ pub(super) fn segment_track(p: &Palette) -> Div {
         .bg(rgb(p.stage))
 }
 pub(super) fn segment(
-    button: gpui::Stateful<Div>,
     selected: bool,
     p: &Palette,
+    make_button: impl FnOnce(Button) -> gpui::Stateful<Div>,
 ) -> gpui::Stateful<Div> {
-    button
+    // Each control must register its hover and pressed styles only once.
+    make_button(if selected { p.primary } else { p.quiet })
         .w(px(64.))
         .px_0()
-        .h(px(28.))
+        .h(px(30.))
         .rounded(px(7.))
         .aria_selected(selected)
         .text_size(px(13.))
-        .text_color(rgb(p.muted))
         .when(selected, |b| {
-            b.bg(rgb(p.panel))
-                .shadow_sm()
-                .text_color(rgb(p.accent))
-                .font_weight(FontWeight::SEMIBOLD)
+            b.shadow_sm().font_weight(FontWeight::SEMIBOLD)
         })
 }
 
@@ -107,7 +121,7 @@ impl Launcher {
             .h(px(34.))
             .px(px(15.))
             .rounded(px(8.))
-            .focus_visible(|x| x.border_2().border_color(rgb(p.accent)))
+            .focus_visible(|x| x.border_2().border_color(rgb(p.text)))
             .on_click(cx.listener(move |this, _, w, cx| this.choose(action, w, cx)))
     }
     pub(super) fn reveal_welcome(&self, w: &mut Window, cx: &mut Context<Self>) {
@@ -157,6 +171,7 @@ impl Launcher {
         login: bool,
         record: bool,
         limit: i64,
+        remove: i64,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if login != self.login {
@@ -164,15 +179,21 @@ impl Launcher {
                 .map_err(|_| anyhow::anyhow!("无法修改 Windows 登录项，请检查权限"))?;
             self.login = login;
         }
-        let permission = plugins::pending(&self.prefs).unwrap_or(plugins::HISTORY);
-        (permission.apply)(&mut self.library, record, cx)
-            .map_err(|_| anyhow::anyhow!("无法更改插件权限，请检查本地数据目录"))?;
-        if permission.scope == plugins::HISTORY.scope && self.library.limit() != limit {
-            self.library.set_limit(limit, cx)?;
-        }
         let mut prefs = self.prefs.clone();
         prefs.onboarded = true;
         if let Some(consent) = plugins::pending(&prefs) {
+            if consent.scope == plugins::HISTORY.scope
+                && self.library.limit() != limit
+                && let LimitChange::NeedsConfirmation(count) =
+                    self.library.set_limit(limit, remove, cx)?
+            {
+                if let Some(Prompt::Welcome { remove, .. }) = &mut self.prompt {
+                    *remove = count;
+                }
+                anyhow::bail!("历史记录数量已变化，请重新确认保留上限");
+            }
+            (consent.apply)(&mut self.library, record, cx)
+                .map_err(|_| anyhow::anyhow!("无法更改插件权限，请检查本地数据目录"))?;
             prefs.reviewed.push(consent.scope.to_owned());
         }
         self.apply_options(prefs, cx)?;
@@ -180,6 +201,7 @@ impl Launcher {
             login,
             record: (p.current)(&self.library),
             limit,
+            remove: 0,
         });
         Ok(())
     }
@@ -241,17 +263,26 @@ impl Launcher {
         match (&mut self.prompt, choice) {
             (Some(Prompt::Welcome { login, .. }), Choice::Login) => *login = !*login,
             (Some(Prompt::Welcome { record, .. }), Choice::Record) => *record = !*record,
-            (Some(Prompt::Welcome { limit, .. }), Choice::Limit(n)) => *limit = n,
+            (Some(Prompt::Welcome { limit, remove, .. }), Choice::Limit(n)) => {
+                match self.library.database().and_then(|db| db.excess(n)) {
+                    Ok(count) => {
+                        *limit = n;
+                        *remove = count;
+                    }
+                    Err(_) => self.prompt_error = Some("无法读取剪贴板历史，请重试".into()),
+                }
+            }
             (
                 Some(Prompt::Welcome {
                     login,
                     record,
                     limit,
+                    remove,
                 }),
                 Choice::Accept,
             ) => {
-                let values = (*login, *record, *limit);
-                if let Err(e) = self.finish_setup(values.0, values.1, values.2, cx) {
+                let values = (*login, *record, *limit, *remove);
+                if let Err(e) = self.finish_setup(values.0, values.1, values.2, values.3, cx) {
                     self.prompt_error = Some(e.to_string())
                 }
             }
@@ -291,13 +322,10 @@ impl Launcher {
         match e.keystroke.key.as_str() {
             "escape" => self.choose(Choice::Cancel, w, cx),
             "tab" => {
-                let order: &[usize] = match self.prompt {
-                    Some(Prompt::Close { .. }) => &[0, 1, 2, 3],
-                    _ if plugins::pending(&self.prefs)
-                        .is_some_and(|p| p.scope != plugins::HISTORY.scope) =>
-                    {
-                        &[0, 1, 5, 6]
-                    }
+                let order: &[usize] = match (self.prompt, plugins::pending(&self.prefs)) {
+                    (Some(Prompt::Close { .. }), _) => &[0, 1, 2, 3],
+                    (_, None) => &[0, 5, 6],
+                    (_, Some(p)) if p.scope != plugins::HISTORY.scope => &[0, 1, 5, 6],
                     _ => &[0, 1, 2, 3, 4, 5, 6],
                 };
                 let active = order
@@ -340,13 +368,14 @@ impl Launcher {
             .border_color(rgb(p.line))
             .rounded(px(16.))
             .shadow_lg();
-        let row = |title: &'static str, subtitle: &'static str, on, action| {
+        let row = |title: &'static str, subtitle: &'static str, on: bool, action| {
             self.item(title, p.quiet, action, cx)
                 .h(px(65.))
                 .px(px(8.))
                 .w_full()
                 .justify_between()
-                .aria_selected(on)
+                .group("switch")
+                .aria_toggled(on.into())
                 .child(
                     div()
                         .flex()
@@ -380,20 +409,16 @@ impl Launcher {
                 login,
                 record,
                 limit,
+                remove,
             } => {
-                let permission = plugins::pending(&self.prefs).unwrap_or(plugins::HISTORY);
-                let history = permission.scope == plugins::HISTORY.scope;
-                let trimming = history
-                    && limit < self.library.limit()
-                    && self
-                        .library
-                        .database()
-                        .and_then(|db| db.exceeds_limit(limit))
-                        .unwrap_or(true);
+                let permission = plugins::pending(&self.prefs);
+                let history = permission.is_some_and(|c| c.scope == plugins::HISTORY.scope);
+                let trimming = history && remove > 0;
                 let mut counts = segment_track(p);
                 for (n, t) in LIMITS {
-                    counts =
-                        counts.child(segment(button(t, Choice::Limit(n), p.quiet), n == limit, p));
+                    counts = counts.child(segment(n == limit, p, |style| {
+                        button(t, Choice::Limit(n), style)
+                    }));
                 }
                 card.w(px(462.))
                     .px(px(24.))
@@ -435,9 +460,9 @@ impl Launcher {
                                                 p.muted
                                             }))
                                             .child(if trimming {
-                                                "确认后会删除超出上限的最早记录，便签不受影响。"
+                                                format!("确认后将删除最早的 {remove} 条历史记录，便签不受影响。")
                                             } else {
-                                                "选择启动和记录偏好，之后可在设置中更改。"
+                                                "选择启动和记录偏好，之后可在设置中更改。".into()
                                             }),
                                     ),
                             ),
@@ -454,13 +479,14 @@ impl Launcher {
                                 login,
                                 Choice::Login,
                             ))
-                            .child(line())
-                            .child(row(
-                                permission.title,
-                                permission.detail,
-                                record,
-                                Choice::Record,
-                            ))
+                            .when_some(permission, |g, permission| {
+                                g.child(line()).child(row(
+                                    permission.title,
+                                    permission.detail,
+                                    record,
+                                    Choice::Record,
+                                ))
+                            })
                             .when(history, |g| {
                                 g.child(
                                     div()

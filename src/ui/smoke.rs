@@ -49,7 +49,7 @@ pub(super) fn starting_restricted() -> bool {
 }
 fn synthetic() -> Result<Snapshot> {
     let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
-    if (7..=13).contains(&n) {
+    if (7..=13).contains(&n) || n == 19 {
         let mut scene = sample::scene()?;
         if n == 13 {
             scene.scene.protected = vec![crate::frame::Restriction {
@@ -59,7 +59,7 @@ fn synthetic() -> Result<Snapshot> {
             }];
             scene.bitmap.redact(&scene.scene);
         }
-        if n == 8 {
+        if n == 8 || n == 19 {
             let b = crate::ocr::fixture();
             for (y, row) in b.bytes.as_chunks::<{ 560 * 4 }>().0.iter().enumerate() {
                 let offset = ((y + 92) * 1000 + 100) * 4;
@@ -298,36 +298,35 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     let mut db = Store::open(dir).unwrap();
     assert!(db.recording().unwrap().is_none());
     let bounds = launcher_rect(h);
-    tap(36, 163); // Notes is the first built-in after Tools.
+    tap(234, 461); // Home opens a fresh note, ready for input.
     pause(220);
     assert_eq!(launcher_rect(h), bounds);
-    tap(297, 77);
     type_text(h, "周五的分享会");
     key(h, VK_RETURN);
     pause(80);
     type_text(h, "整理截图，补上操作说明。");
     pause(900);
-    let (count, notes) = db.page(Filter::Notes, 0).unwrap();
-    assert_eq!(count, 1);
+    let notes = db.index(Filter::Notes, "").unwrap();
+    assert_eq!(notes.len(), 1);
     let id = notes[0].id;
     assert_eq!(
         db.note(id).unwrap(),
         "周五的分享会\n整理截图，补上操作说明。"
     );
     preview();
-    tap(36, 474);
-    tap(135, 86);
+    tap(36, 534);
+    tap(36, 163); // Leave settings via the rail, preserving the selected draft.
     assert_eq!(launcher_rect(h), bounds);
-    tap(619, 87);
-    assert!(db.page(Filter::Notes, 0).unwrap().1[0].pinned);
-    tap(741, 87);
+    tap(699, 87);
+    assert!(db.index(Filter::Notes, "").unwrap()[0].pinned);
+    tap(821, 87);
     preview();
     tap(36, 230);
     assert_eq!(launcher_rect(h), bounds);
     tap(297, 77);
     assert!(db.recording().unwrap().is_none());
     preview();
-    tap(574, 331);
+    tap(614, 361);
     let generation = db.recording().unwrap().expect("explicit opt-in");
     db.record(generation, Clip::Text("会议室 3A  ·  下午两点".into()))
         .unwrap();
@@ -348,34 +347,134 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     preview();
     #[cfg(feature = "visual-tests")]
     assert!(std::path::Path::new(".local/previews/clip-preview.png").is_file());
+    // A preview supports selection, but never accepts editing or writes to the system clipboard.
+    tap(153, 209);
+    pause(200);
+    // In the 96-DPI fixture the three insertion stops are 出行|清|单|：.
+    let mut excerpt_drag = [(419, 150), (436, 150), (453, 150)];
+    drag(h, &excerpt_drag);
+    type_text(h, "不可改");
+    preview();
+    tap(811, 87);
+    assert_eq!(
+        crate::clipboard::COPIED_TEXT
+            .lock()
+            .unwrap()
+            .take()
+            .as_deref(),
+        Some("清单")
+    );
+    assert!(
+        matches!(db.clip(db.index(Filter::All, "").unwrap()[0].id).unwrap(), Clip::Text(v) if v == "出行清单：车票、相机、充电器")
+    );
+    key(h, VK_ESCAPE);
+    pause(120);
+    // A backwards drag also limits "转为便签" to the selection.
+    excerpt_drag.reverse();
+    drag(h, &excerpt_drag);
+    tap(675, 87);
+    pause(180);
+    let excerpt = db.index(Filter::Notes, "清单").unwrap();
+    assert_eq!(excerpt.len(), 1);
+    assert_eq!(db.note(excerpt[0].id).unwrap(), "清单");
+    tap(36, 230);
+    pause(180);
+    println!("Read-only history preview copied and converted only the selected characters");
     // Select a non-leading search hit by keyboard, then convert it.
     tap(176, 120);
     type_text(h, "会议室");
     pause(350);
     key(h, VK_RETURN);
     pause(320);
-    tap(633, 87);
+    tap(713, 87);
     key(h, VK_ESCAPE);
     pause(160);
-    let (count, saved) = db.page(Filter::Notes, 0).unwrap();
-    assert_eq!(count, 2);
+    let saved = db.index(Filter::Notes, "").unwrap();
+    assert_eq!(saved.len(), 3);
     assert!(db.note(saved[1].id).unwrap().starts_with("会议室"));
     tap(36, 230);
     assert_eq!(launcher_rect(h), bounds);
     tap(297, 77);
     assert!(db.recording().unwrap().is_none());
-    tap(304, 481);
+    tap(297, 77);
+    tap(614, 361);
+    let generation = db.recording().unwrap().unwrap();
+    tap(36, 468);
+    tap(810, 287); // Disable the history plugin while recording.
+    assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
+    assert!(db.recording().unwrap().is_none());
+    assert!(!db.record(generation, Clip::Text("late".into())).unwrap());
+    tap(810, 287);
+    assert!(options::Options::load(&db).unwrap().plugins["clipboard"]);
+    assert!(db.recording().unwrap().is_none());
+    tap(745, 287);
+    assert_eq!(db.index(Filter::All, "").unwrap().len(), 3);
+    tap(36, 534);
+    tap(146, 219);
+    tap(671, 200);
+    assert_eq!(db.limit().unwrap(), 25);
+    tap(800, 200);
+    assert_eq!(db.limit().unwrap(), 100);
+    // A reduction below the number of records must wait for confirmation.
+    db.set_recording(true).unwrap();
+    let g = db.recording().unwrap().unwrap();
+    for i in 0..24 {
+        db.record(g, Clip::Text(format!("临时记录 {i}"))).unwrap();
+    }
+    db.set_recording(false).unwrap();
+    tap(671, 200);
+    assert_eq!(db.limit().unwrap(), 100);
+    key(h, VK_ESCAPE);
+    pause(140);
+    assert_eq!(db.index(Filter::All, "").unwrap().len(), 27);
+    tap(671, 200);
+    preview();
+    tap(794, 359);
+    assert_eq!(db.limit().unwrap(), 25);
+    assert_eq!(db.index(Filter::All, "").unwrap().len(), 25);
+    tap(800, 200);
+    key(h, VK_ESCAPE);
+    pause(150);
+    println!("History limit changes requested confirmation only before trimming actual records");
+    tap(304, 541);
     key(h, VK_ESCAPE);
     pause(160);
-    assert_eq!(db.page(Filter::All, 0).unwrap().0, 3);
-    tap(304, 481);
-    tap(574, 331);
-    assert_eq!(db.page(Filter::All, 0).unwrap().0, 0);
-    assert_eq!(db.page(Filter::Notes, 0).unwrap().0, 2);
+    assert_eq!(db.index(Filter::All, "").unwrap().len(), 25);
+    tap(304, 541);
+    tap(614, 361);
+    assert_eq!(db.index(Filter::All, "").unwrap().len(), 0);
+    assert_eq!(db.index(Filter::Notes, "").unwrap().len(), 3);
+    // A full list is navigable without paging. Editing the final item verifies
+    // that after scrolling the visible row maps back to the correct record.
+    for n in 0..47 {
+        let title = [
+            "整理分享会的演示稿",
+            "确认周末出发时间",
+            "预订会议室",
+            "演示录屏检查",
+            "收集参会反馈",
+            "打印行程单",
+        ][n % 6];
+        db.save_note(None, &format!("{title}\n第 {} 次记录", n + 1))
+            .unwrap();
+    }
+    let last = db.index(Filter::Notes, "").unwrap().last().unwrap().id;
+    let original = db.note(last).unwrap();
+    tap(36, 163);
+    wheel(h, 190, 265, -100);
+    tap(170, 483);
+    preview();
+    type_text(h, "误触");
+    key(h, VK_DELETE);
+    tap(384, 151);
+    type_text(h, "已核对");
+    pause(850);
+    assert_eq!(db.note(last).unwrap(), format!("已核对{original}"));
+    println!("Scrolled to and edited the last of 50 notes");
     tap(36, 95);
     pause(250);
     assert_eq!(launcher_rect(h), bounds);
-    println!("Tools, notes and clipboard have identical window bounds");
+    println!("Capture, notes and clipboard have identical window bounds");
     println!(
         "Local notes, autosave, pinning, opt-in, conversion, pause and clear verified with synthetic data"
     );
@@ -424,13 +523,13 @@ fn exercise(theme_path: &std::path::Path) {
             pause(175);
         }
     };
-    press(36, 474);
+    press(36, 534);
     assert!(
         !theme_path.exists(),
         "welcome must block background controls"
     );
-    press(505, 332);
-    press(551, 391);
+    press(545, 362);
+    press(591, 421);
     pause(130);
     let db = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
     let prefs = || options::Options::load(&db).unwrap();
@@ -438,59 +537,85 @@ fn exercise(theme_path: &std::path::Path) {
     assert!(db.recording().unwrap().is_none());
     assert_eq!(db.limit().unwrap(), 50);
     println!("Welcome accepted with no automatic opt-in");
-    for (x, expected) in [(684, "light"), (733, "dark"), (615, "system")] {
-        press(36, 474);
+    for (x, expected) in [(742, "light"), (810, "dark"), (673, "system")] {
+        press(36, 534);
         assert!(find("DeskTwill · 设置", false).is_null());
         assert_eq!(launcher_rect(h), bounds);
         preview();
         press(x, 126);
         assert_eq!(std::fs::read_to_string(theme_path).unwrap(), expected);
-        press(138, 86);
+        press(36, 95);
         assert_eq!(launcher_rect(h), bounds);
         preview();
+        if expected == "light" {
+            press(36, 468);
+            assert_eq!(launcher_rect(h), bounds);
+            preview();
+            press(36, 534);
+            key(h, VK_ESCAPE);
+            pause(180);
+            press(815, 90); // Show only disabled plugins.
+            press(810, 177);
+            assert!(prefs().plugins["text-count"]);
+            press(36, 95);
+            preview();
+            press(742, 464); // Enabled counter on the home screen.
+            type_text(h, "DeskTwill 使用指南");
+            key(h, VK_RETURN);
+            pause(80);
+            type_text(h, "整理截图，补上操作说明。");
+            pause(800);
+            preview();
+            assert_eq!(db.index(crate::store::Filter::Notes, "").unwrap().len(), 0);
+            press(36, 468);
+            press(810, 397);
+            assert!(!prefs().plugins["text-count"]);
+            press(36, 95);
+            println!("Plugin filters, activation, scratch text and deactivation verified");
+        }
     }
-    press(36, 474);
-    for y in [145, 189, 233, 277, 321] {
+    press(36, 534);
+    for y in [87, 131, 175, 219, 263] {
         press(146, y);
         preview();
         match y {
-            145 => {
-                press(632, 281);
+            87 => {
+                press(712, 281);
                 assert_eq!(prefs().closing, options::Closing::Tray);
-                press(544, 281);
+                press(624, 281);
                 assert_eq!(prefs().closing, options::Closing::Ask);
             }
-            189 => {
-                press(743, 218);
+            131 => {
+                press(823, 218);
                 key(h, VK_F6);
                 pause(160);
                 assert_eq!(prefs().keys[1], "F6");
-                press(743, 218);
+                press(823, 218);
                 key(h, VK_F2);
                 pause(160);
                 assert_eq!(prefs().keys[1], "F2");
             }
-            233 => {
-                press(742, 244);
+            175 => {
+                press(822, 244);
                 assert!(prefs().capture.pointer);
-                press(742, 244);
+                press(822, 244);
                 assert!(!prefs().capture.pointer);
             }
-            277 => {
+            219 => {
                 assert_eq!(db.limit().unwrap(), 50);
-                press(720, 200);
+                press(800, 200);
                 assert_eq!(db.limit().unwrap(), 100);
             }
             _ => {}
         }
     }
-    press(146, 145);
+    press(146, 87);
     key(h, VK_ESCAPE);
     pause(220);
     assert_eq!(launcher_rect(h), bounds);
-    press(770, 30);
+    press(850, 30);
     preview();
-    press(36, 474);
+    press(36, 534);
     key(h, VK_TAB);
     pause(100);
     key(h, VK_SPACE);
@@ -499,14 +624,14 @@ fn exercise(theme_path: &std::path::Path) {
     pause(160);
     assert_eq!(prefs().closing, options::Closing::Ask);
     drop(db);
-    press(735, 489);
+    press(815, 549);
     preview();
     #[cfg(feature = "visual-tests")]
     assert!(std::path::Path::new(".local/previews/shortcuts.png").is_file());
     key(h, VK_ESCAPE);
     pause(250);
-    press(36, 474);
-    press(735, 126);
+    press(36, 534);
+    press(815, 126);
     key(h, VK_ESCAPE);
     pause(200);
     assert_eq!(std::fs::read_to_string(theme_path).unwrap(), "dark");
@@ -531,8 +656,9 @@ fn exercise(theme_path: &std::path::Path) {
     assert_eq!(h, wait(MAIN));
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     println!("Protected selection refused, Esc restored launcher, clipboard sequence unchanged");
-    press(36, 474);
-    press(685, 126);
+    press(36, 534);
+    press(146, 87); // The settings pane remembers the last page (Privacy).
+    press(742, 126);
     key(h, VK_ESCAPE);
     pause(200);
     assert_eq!(std::fs::read_to_string(theme_path).unwrap(), "light");
@@ -636,6 +762,19 @@ fn exercise(theme_path: &std::path::Path) {
     println!("Escape registration was released");
     edit_and_review();
     manual_refresh(h);
+    trigger();
+    let shot = wait(SHOT);
+    key(shot, VK_F4);
+    pause(100);
+    drag(shot, &[(100, 92), (660, 272)]);
+    click(shot, 595, 305);
+    pause(800);
+    click(shot, 904, 62);
+    pause(200);
+    assert!(
+        find(SHOT, true).is_null(),
+        "OCR close button must exit the overlay"
+    );
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     println!("All modes ended, clipboard sequence unchanged");
 }
@@ -693,7 +832,13 @@ fn drag(h: HWND, points: &[(i32, i32)]) {
     mouse(h, WM_MOUSEMOVE, x, y);
     mouse(h, WM_LBUTTONDOWN, x, y);
     for &(x, y) in &points[1..] {
-        mouse(h, WM_MOUSEMOVE, x, y);
+        unsafe {
+            assert_ne!(
+                PostMessageW(h, WM_MOUSEMOVE, 1, (x | (y << 16)) as isize),
+                0
+            );
+        }
+        pause(40);
     }
     let (x, y) = *points.last().unwrap();
     mouse(h, WM_LBUTTONUP, x, y);
@@ -784,13 +929,24 @@ fn edit_and_review() {
     drag(h, &[(100, 92), (660, 272)]);
     click(h, 595, 305);
     pause(950);
-    click(h, 720, 584); // reselect
+    click(h, 500, 205); // enlarge the entire crop
+    key(h, VK_ESCAPE);
+    pause(150);
+    click(h, 775, 615); // reselect
     pause(200);
     drag(h, &[(100, 92), (660, 272)]);
     click(h, 595, 305);
     pause(800);
-    click(h, 810, 90); // retry on the same frozen crop
+    click(h, 844, 62); // retry on the same frozen crop
     pause(720);
+    #[cfg(feature = "visual-tests")]
+    {
+        key(h, VK_F10);
+        pause(120);
+    }
+    type_text(h, "误触");
+    key(h, VK_DELETE);
+    click(h, 96, 384);
     // Push the OCR result beyond the viewport. Click the first and last
     // visible rows after scrolling, then remove only the synthetic blank lines.
     for _ in 0..12 {
@@ -798,20 +954,26 @@ fn edit_and_review() {
     }
     pause(200);
     wheel(h, 350, 400, 20);
-    click(h, 166, 335);
+    click(h, 96, 384);
     type_text(h, "新");
-    wheel(h, 350, 400, -20);
-    click(h, 166, 530);
+    #[cfg(feature = "visual-tests")]
+    {
+        key(h, VK_F10);
+        pause(160);
+    }
+    // Drag the thumb down and confirm that the last line is addressable.
+    drag(h, &[(911, 405), (911, 470), (911, 555)]);
+    click(h, 96, 557);
     key(h, VK_END);
     type_text(h, "!");
     wheel(h, 350, 400, 20);
-    click(h, 166, 335);
+    click(h, 96, 384);
     key(h, VK_END);
     for _ in 0..12 {
         key(h, VK_DELETE);
     }
     pause(200);
-    click(h, 798, 584);
+    click(h, 871, 615);
     pause(1000);
     let text = TEXT.lock().unwrap();
     let s = String::from_utf16(
@@ -824,7 +986,13 @@ fn edit_and_review() {
     )
     .unwrap();
     println!("OCR sink {s:?}");
-    assert!(s.starts_with("新") && s.contains("北京") && s.contains("\r\n") && s.ends_with("!\0"));
+    assert!(
+        s.starts_with("新海岸")
+            && !s.contains("误触")
+            && s.contains("北京")
+            && s.contains("\r\n")
+            && s.ends_with("!\0")
+    );
     for mode in [467, 548, 467] {
         if find(SHOT, true).is_null() {
             trigger();
@@ -904,10 +1072,10 @@ fn edit_and_review() {
                 let border = wait("DeskTwill · 录制边界");
                 assert!(native::aligned(border, Rect::new(190, 190, 550, 390)));
                 assert!(!find("DeskTwill · 演示反馈", true).is_null());
-                click(panel, 230, 31);
+                click(panel, 194, 31);
                 pause(300);
                 assert!(find("DeskTwill · 演示反馈", true).is_null());
-                click(panel, 230, 31);
+                click(panel, 194, 31);
                 pause(260);
                 click(panel, 330, 73);
                 pause(180);
@@ -916,7 +1084,7 @@ fn edit_and_review() {
                 click(panel, 381, 73); // disable for rest of session
                 pause(180);
                 click(panel, 380, 72); // turn off key demonstration
-                click(panel, 378, 25);
+                click(panel, 343, 25);
             } else {
                 click(panel, 274, 31);
             }
@@ -961,12 +1129,10 @@ fn edit_and_review() {
                 }
                 pause(300);
                 assert!(find("保存录屏", true).is_null());
-                key(h, VK_ESCAPE);
+                click(h, 940, 56); // Closing asks first, keeping the MP4 available.
                 pause(150);
                 assert_eq!(find(SHOT, true), h);
-                key(h, VK_ESCAPE);
-                pause(100);
-                key(h, VK_ESCAPE);
+                click(h, 940, 56);
                 println!("Video stopped, review dismissed, recording discarded");
             }
             11 => {
@@ -1023,7 +1189,7 @@ fn edit_and_review() {
     let panel = wait(PANEL);
     pause(760);
     assert!(find(SHOT, true).is_null());
-    click(panel, 380, 24);
+    click(panel, 343, 24);
     assert_eq!(wait(SHOT), h);
     key(h, VK_ESCAPE);
     pause(140);
@@ -1073,7 +1239,7 @@ fn gpui_synthetic_desktop() {
                         pause(250);
                         if result.is_ok() {
                             let dpi = GetDpiForWindow(h) as i32;
-                            click(h, 238 * dpi / 96, 297 * dpi / 96);
+                            click(h, 278 * dpi / 96, 327 * dpi / 96);
                             pause(180);
                         }
                         key(h, VK_X);

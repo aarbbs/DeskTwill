@@ -1,23 +1,25 @@
-use super::{editor::Draft, *};
+use super::{
+    super::text_field::{Field, Kind, Scrollbar},
+    editor::Draft,
+    *,
+};
 use crate::{
     clipboard,
-    store::{Clip, Entry, PAGE_SIZE, Store},
+    store::{Clip, Entry, EntryKey, Store},
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::Stateful;
-use std::path::PathBuf;
+use gpui::{ScrollStrategy, Stateful, UniformListScrollHandle, uniform_list};
+use std::{collections::HashMap, ops::Range, path::PathBuf};
+use windows_sys::Win32::Foundation::HWND;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
-    Enter(&'static plugins::Plugin),
+    Go(Section),
     Open(Filter),
-    Tools,
     Search,
     ClearQuery,
     FinishSearch,
     Back,
-    Prev,
-    Next,
     Toggle,
     Delete(i64),
     Clear,
@@ -46,14 +48,14 @@ struct Row {
 }
 
 enum PreviewContent {
-    Text(String),
+    Text(Box<Field>),
     Image(Arc<RenderImage>),
 }
 
 #[derive(Clone, Copy, Default)]
 struct Bookmark {
     filter: Filter,
-    page: usize,
+    offset: gpui::Pixels,
     selected: Option<i64>,
 }
 #[derive(Default)]
@@ -65,12 +67,16 @@ pub(super) struct Library {
     listener: Option<clipboard::Listener>,
     pub(super) recording: bool,
     pub(super) searching: bool,
-    pub(super) queries: [Draft; 2],
-    pub(super) open: bool,
+    pub(super) queries: [Field; 2],
+    pub(super) section: Section,
+    // A scratch buffer never participates in note autosave or search.
+    pub(super) counter: Field,
     pub(super) filter: Filter,
-    rows: Vec<Row>,
-    total: usize,
-    page: usize,
+    keys: Vec<EntryKey>,
+    rows: HashMap<usize, Row>,
+    scroll: [UniformListScrollHandle; 2],
+    bar: Scrollbar,
+    select_after_load: Option<Bookmark>,
     confirm: Option<Confirm>,
     pub(super) draft: Option<Draft>,
     save_failed: bool,
@@ -83,26 +89,36 @@ pub(super) struct Library {
 
 impl Library {
     #[cfg(all(test, feature = "visual-tests"))]
+    pub(super) fn scrolling_notes(&self) -> bool {
+        self.section == Section::Notes && self.keys.len() > 10
+    }
+
+    #[cfg(all(test, feature = "visual-tests"))]
+    pub(super) fn has_clip_selection(&self) -> bool {
+        matches!(&self.preview, Some((_, PreviewContent::Text(field))) if field.selected().is_some())
+    }
+
+    #[cfg(all(test, feature = "visual-tests"))]
     pub(super) fn previewing(&self) -> bool {
         self.preview.is_some()
     }
 
-    pub(super) fn new(dir: Option<PathBuf>, cx: &mut Context<Launcher>) -> Self {
+    pub(super) fn new(dir: Option<PathBuf>, prefs: &Options, cx: &mut Context<Launcher>) -> Self {
         let mut library = Self {
             dir,
             ..Default::default()
         };
-        if library.connect(cx).is_err() {
+        if library.connect(prefs, cx).is_err() {
             library.notice = Some(("本地数据不可用", true));
         }
         library
     }
 
-    fn connect(&mut self, cx: &mut Context<Launcher>) -> Result<()> {
+    fn connect(&mut self, prefs: &Options, cx: &mut Context<Launcher>) -> Result<()> {
         let dir = self.dir.as_ref().context("没有本地数据目录")?;
         let db = Store::open(dir)?;
         self.db = Some(db);
-        plugins::load(self, cx)
+        plugins::load(self, prefs, cx)
     }
 
     pub(super) fn listen(&mut self, _cx: &mut Context<Launcher>) -> Result<()> {
@@ -127,8 +143,7 @@ impl Library {
                             }
                             if change.is_err() {
                                 library.notice = Some(("历史记录写入失败", true));
-                            } else if library.open
-                                && library.filter != Filter::Notes
+                            } else if library.section == Section::History
                                 && library.confirm.is_none()
                             {
                                 library.reload(cx);
@@ -152,65 +167,109 @@ impl Library {
     }
 
     fn release_rows(&mut self, cx: &mut Context<Launcher>) {
-        for row in self.rows.drain(..) {
+        for (_, row) in self.rows.drain() {
             if let Some(image) = row.image {
                 cx.drop_image(image, None);
             }
         }
+        self.keys.clear();
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Launcher>) {
-        if self.open {
+        if self.section.is_library() {
             self.reload(cx)
         }
     }
+
+    fn reset_scroll(&self) {
+        self.scroll[self.index()].scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
     fn reload(&mut self, cx: &mut Context<Launcher>) {
         self.search_task = None;
-        let result = self.database().and_then(|db| {
-            if self.queries[self.index()].buffer.value().trim().is_empty() {
-                db.page(self.filter, self.page)
-            } else {
-                db.search(
-                    self.filter,
-                    self.page,
-                    self.queries[self.index()].buffer.value(),
-                )
+        let query = self.queries[self.index()].buffer.value().trim().to_owned();
+        let filter = self.filter;
+        // Clipboard history is capped at 100. Read unbounded note indices off the UI thread.
+        let Some(dir) = self
+            .dir
+            .clone()
+            .filter(|_| filter == Filter::Notes || !query.is_empty())
+        else {
+            let result = self.database().and_then(|db| db.index(filter, ""));
+            self.apply_rows(result, cx);
+            return;
+        };
+        // A new query cancels delivery from the previous worker. Neither scrolling
+        // nor pressing Enter to open a match should repeat the DPAPI scan.
+        self.search_task = Some(cx.spawn(async move |view, cx| {
+            if !query.is_empty() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(125))
+                    .await;
             }
-        });
-        self.apply_rows(result, cx)
+            let result = cx
+                .background_executor()
+                .spawn(async move { Store::reader(&dir)?.index(filter, &query) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.library.search_task = None;
+                this.library.apply_rows(result, cx);
+                cx.notify();
+            });
+        }));
     }
-    fn apply_rows(&mut self, result: Result<(usize, Vec<Entry>)>, cx: &mut Context<Launcher>) {
+
+    fn apply_rows(&mut self, result: Result<Vec<EntryKey>>, cx: &mut Context<Launcher>) {
         self.release_rows(cx);
-        self.total = 0;
         match result {
-            Ok((total, rows)) => {
-                self.total = total;
-                self.page = self.page.min(total.saturating_sub(1) / PAGE_SIZE);
-                self.rows = rows
-                    .into_iter()
-                    .map(|mut item| {
-                        let image = item
-                            .thumbnail
-                            .take()
-                            .map(super::super::overlay::render_bitmap);
-                        Row { item, image }
-                    })
-                    .collect();
+            Ok(keys) => {
+                self.keys = keys;
+                self.open_selection(cx);
             }
-            Err(_) => self.notice = Some(("无法读取本地数据，请检查目录权限", true)),
+            Err(_) => {
+                self.select_after_load = None;
+                self.notice = Some(("无法读取本地数据，请检查目录权限", true));
+            }
+        }
+    }
+
+    fn open_selection(&mut self, cx: &mut Context<Launcher>) {
+        let Some(bookmark) = self.select_after_load.take() else {
+            return;
+        };
+        // An asynchronous query can render an empty list before its keys arrive.
+        // Restore the offset here, after GPUI has clamped that empty frame to zero.
+        self.scroll[self.index()]
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui::point(px(0.), bookmark.offset));
+        let Some(key) = bookmark
+            .selected
+            .and_then(|id| self.keys.iter().find(|k| k.id == id))
+            .or_else(|| self.keys.first())
+        else {
+            return;
+        };
+        let id = key.id;
+        let result = if self.filter == Filter::Notes {
+            self.database().and_then(|db| db.note(id)).map(|text| {
+                self.draft = Some(Draft::new(Some(id), &text));
+            })
+        } else {
+            self.clear_preview(cx);
+            self.load(id, None, cx)
+        };
+        if result.is_err() {
+            self.notice = Some(("无法打开此记录", true));
         }
     }
 
     // Decode only the selected full-size entry. Dropping the task when navigating
     // away also prevents a late result from overwriting a newer copy.
-    fn load(
-        &mut self,
-        id: i64,
-        preview: bool,
-        w: &mut Window,
-        cx: &mut Context<Launcher>,
-    ) -> Result<()> {
+    fn load(&mut self, id: i64, copy_to: Option<HWND>, cx: &mut Context<Launcher>) -> Result<()> {
         let dir = self.dir.clone().context("没有数据目录")?;
+        let preview = copy_to.is_none();
         self.notice = Some((
             if preview {
                 "正在加载预览…"
@@ -219,7 +278,7 @@ impl Library {
             },
             false,
         ));
-        self.loading = Some(cx.spawn_in(w, async move |view, cx| {
+        self.loading = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -243,7 +302,7 @@ impl Library {
                     Ok::<_, anyhow::Error>(clip)
                 })
                 .await;
-            let _ = view.update_in(cx, |this, w, cx| {
+            let _ = view.update(cx, |this, cx| {
                 let data = &mut this.library;
                 data.notice = match result {
                     Ok(clip) if preview => {
@@ -251,18 +310,14 @@ impl Library {
                             Clip::Image(image) => {
                                 PreviewContent::Image(super::super::overlay::render_bitmap(image))
                             }
-                            Clip::Text(mut text) => {
-                                if text.len() > 16_384 {
-                                    text.truncate(text.floor_char_boundary(16_384));
-                                    text.push_str("\n…（仅预览部分内容，复制可取全文）");
-                                }
-                                PreviewContent::Text(text)
+                            Clip::Text(text) => {
+                                PreviewContent::Text(Box::new(Field::preview(text)))
                             }
                         };
                         data.preview = Some((id, content));
                         None
                     }
-                    Ok(clip) => Some(if clipboard::copy(native::hwnd(w), clip).is_ok() {
+                    Ok(clip) => Some(if clipboard::copy(copy_to.unwrap(), clip).is_ok() {
                         ("已复制到剪贴板", false)
                     } else {
                         ("复制失败，请重试", true)
@@ -283,21 +338,27 @@ impl Library {
             .and_then(Store::limit)
             .unwrap_or(crate::store::HISTORY_LIMIT)
     }
-    pub(super) fn set_limit(&mut self, limit: i64, cx: &mut Context<Launcher>) -> Result<()> {
-        self.db
+    pub(super) fn set_limit(
+        &mut self,
+        limit: i64,
+        approved: i64,
+        cx: &mut Context<Launcher>,
+    ) -> Result<LimitChange> {
+        let change = self
+            .db
             .as_mut()
             .context("本地数据不可用")?
-            .set_limit(limit)?;
-        if self.open && self.filter != Filter::Notes {
+            .set_limit(limit, approved)?;
+        if matches!(change, LimitChange::Applied(n) if n > 0) && self.section == Section::History {
             self.clear_preview(cx);
             self.reload(cx)
         }
-        Ok(())
+        Ok(change)
     }
     pub(super) fn clear_history(&mut self, cx: &mut Context<Launcher>) -> Result<()> {
         self.db.as_mut().context("本地数据不可用")?.clear()?;
         self.clear_preview(cx);
-        if self.open {
+        if self.section.is_library() {
             self.reload(cx)
         }
         Ok(())
@@ -324,24 +385,52 @@ impl Library {
     fn index(&self) -> usize {
         usize::from(self.filter == Filter::Notes)
     }
-    pub(super) fn query_mut(&mut self) -> &mut Draft {
+    pub(super) fn query_mut(&mut self) -> &mut Field {
         let n = self.index();
         &mut self.queries[n]
     }
-    pub(super) fn input(&self) -> Option<&Draft> {
-        if self.searching {
+    pub(super) fn input(&self) -> Option<&Field> {
+        if self.section == Section::Counter {
+            Some(&self.counter)
+        } else if self.searching {
             Some(&self.queries[self.index()])
         } else {
-            self.draft.as_ref()
+            self.draft.as_ref().map(|d| &d.field)
         }
     }
-    pub(super) fn input_mut(&mut self) -> Option<&mut Draft> {
-        if self.searching {
+    pub(super) fn input_mut(&mut self) -> Option<&mut Field> {
+        if self.section == Section::Counter {
+            Some(&mut self.counter)
+        } else if self.searching {
             Some(self.query_mut())
         } else {
-            self.draft.as_mut()
+            self.draft.as_mut().map(|d| &mut d.field)
         }
     }
+    // A read-only preview receives pointer selection, never text input or IME.
+    pub(super) fn pointer_field_mut(&mut self) -> Option<&mut Field> {
+        if self.section == Section::History && !self.searching {
+            if let Some((_, PreviewContent::Text(field))) = &mut self.preview {
+                return Some(field);
+            }
+            return None;
+        }
+        self.input_mut()
+    }
+
+    pub(super) fn clear_clip_selection(&mut self) {
+        if let Some((_, PreviewContent::Text(field))) = &mut self.preview {
+            field.clear_selection();
+        }
+    }
+
+    fn selected_clip(&self, id: i64) -> Option<&str> {
+        match &self.preview {
+            Some((current, PreviewContent::Text(field))) if *current == id => field.selected(),
+            _ => None,
+        }
+    }
+
     pub(super) fn composing(&self) -> bool {
         self.input().is_some_and(|d| d.buffer.marked.is_some())
     }
@@ -351,36 +440,13 @@ impl Library {
         if self.composing() {
             return;
         }
-        self.page = 0;
+        self.select_after_load = None;
+        self.reset_scroll();
         self.notice = None;
         self.clear_preview(cx);
         self.draft = None;
-        let query = self.queries[self.index()].buffer.value().trim().to_owned();
-        let Some(dir) = self.dir.clone().filter(|_| !query.is_empty()) else {
-            self.reload(cx);
-            return;
-        };
         self.release_rows(cx);
-        self.total = 0;
-
-        let filter = self.filter;
-        // Full text is encrypted. Debounce on the UI thread and run DPAPI
-        // and SQLite on a read-only worker. A new query drops the old task.
-        self.search_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(125))
-                .await;
-            let result = cx
-                .background_executor()
-                .spawn(async move { Store::reader(&dir)?.search(filter, 0, &query) })
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                let library = &mut this.library;
-                library.search_task = None;
-                library.apply_rows(result, cx);
-                cx.notify();
-            });
-        }));
+        self.reload(cx);
     }
     fn clear_preview(&mut self, cx: &mut Context<Launcher>) {
         self.loading = None;
@@ -388,11 +454,21 @@ impl Library {
             cx.drop_image(img, None)
         }
     }
-    fn execute(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Launcher>) -> Result<()> {
+    fn execute(
+        &mut self,
+        cmd: Command,
+        prefs: &Options,
+        w: &mut Window,
+        cx: &mut Context<Launcher>,
+    ) -> Result<()> {
         use Command::*;
         if self.confirm.is_some() && !matches!(cmd, Cancel | Back | Confirm) {
             return Ok(());
         }
+        let edited = self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.field.buffer.value() != d.saved);
         if !matches!(cmd, DiscardDraft | CopyDraft) {
             self.discard = false;
             ensure!(!self.composing(), "请先完成输入法选词");
@@ -400,10 +476,10 @@ impl Library {
         }
         self.searching = false;
         self.notice = None;
-        if self.open && matches!(cmd, Enter(_) | Tools | Back | New | FromClip(_)) {
+        if self.section.is_library() && matches!(cmd, Go(_) | Back | New | FromClip(_)) {
             self.bookmarks[self.index()] = Some(Bookmark {
                 filter: self.filter,
-                page: self.page,
+                offset: self.scroll[self.index()].0.borrow().base_handle.offset().y,
                 selected: self
                     .draft
                     .as_ref()
@@ -411,76 +487,74 @@ impl Library {
                     .or_else(|| self.preview.as_ref().map(|(id, _)| *id)),
             });
         }
-        if matches!(cmd, Enter(_) | Open(_) | New) {
-            self.open = true;
-            if self.db.is_none() {
-                self.connect(cx)?
-            }
-        }
         let notes = self.filter == Filter::Notes;
-        let mut auto_select = false;
-        let mut preferred = None;
+        self.select_after_load = None;
         match cmd {
-            Tools | Back if self.confirm.is_some() => self.confirm = None,
+            Back if self.confirm.is_some() => self.confirm = None,
             Back if self.draft.is_some() || self.preview.is_some() => {
                 self.draft = None;
                 self.clear_preview(cx)
             }
-            Tools | Back => {
+            Go(Section::Home | Section::Market | Section::Counter) | Back => {
                 self.clear_preview(cx);
                 self.draft = None;
-                self.open = false;
+                self.section = if let Go(section) = cmd {
+                    section
+                } else {
+                    Section::Home
+                };
                 self.search_task = None;
                 self.release_rows(cx);
                 return Ok(());
             }
             Search => {
+                self.clear_clip_selection();
                 self.searching = true;
                 let d = self.query_mut();
                 d.buffer.select(0..d.buffer.value().len());
                 return Ok(());
             }
             ClearQuery => {
-                *self.query_mut() = Draft::default();
+                *self.query_mut() = Field::default();
                 self.query_changed(cx);
                 return Ok(());
             }
             FinishSearch => {
-                auto_select = true;
+                self.select_after_load = Some(Bookmark {
+                    filter: self.filter,
+                    ..Default::default()
+                });
             }
-            Enter(plugin) => {
+            Go(section) => {
                 self.clear_preview(cx);
                 self.draft = None;
-                let slot = usize::from(plugin.view == Filter::Notes);
+                self.section = section;
+                let slot = usize::from(section == Section::Notes);
                 let cursor = self.bookmarks[slot].unwrap_or(Bookmark {
-                    filter: plugin.view,
+                    filter: if section == Section::Notes {
+                        Filter::Notes
+                    } else {
+                        Filter::All
+                    },
                     ..Default::default()
                 });
                 self.filter = cursor.filter;
-                self.page = cursor.page;
-                preferred = cursor.selected;
-                auto_select = true;
+                self.release_rows(cx);
+                if self.db.is_none() {
+                    self.connect(prefs, cx)?
+                }
+                self.select_after_load = Some(cursor);
             }
             Open(filter) => {
                 self.clear_preview(cx);
                 self.draft = None;
                 self.filter = filter;
-                self.page = 0;
-                auto_select = true;
-            }
-            Prev | Next => {
-                if matches!(cmd, Prev) && self.page == 0
-                    || matches!(cmd, Next) && (self.page + 1) * PAGE_SIZE >= self.total
-                {
-                    return Ok(());
-                }
-                self.draft = None;
-                self.clear_preview(cx);
-                self.page = if matches!(cmd, Next) {
-                    self.page + 1
-                } else {
-                    self.page.saturating_sub(1)
-                };
+                self.reset_scroll();
+                self.release_rows(cx);
+                self.select_after_load = Some(Bookmark {
+                    filter: self.filter,
+                    ..Default::default()
+                });
             }
             DiscardDraft if !self.discard => {
                 self.discard = true;
@@ -519,10 +593,17 @@ impl Library {
             },
             Pin(id) => self.database()?.toggle_pin(id)?,
             New | Edit(_) | FromClip(_) => {
+                if self.db.is_none() {
+                    self.connect(prefs, cx)?
+                }
                 let (id, text) = match cmd {
                     Edit(id) => (Some(id), self.database()?.note(id)?),
                     FromClip(id) => {
-                        let Clip::Text(text) = self.database()?.clip(id)? else {
+                        let text = if let Some(selection) = self.selected_clip(id) {
+                            selection.to_owned()
+                        } else if let Clip::Text(text) = self.database()?.clip(id)? {
+                            text
+                        } else {
                             return Ok(());
                         };
                         let text = text.replace('\t', "    ");
@@ -536,23 +617,36 @@ impl Library {
                     _ => (None, String::new()),
                 };
                 self.clear_preview(cx);
+                self.section = Section::Notes;
                 self.filter = Filter::Notes;
                 if !matches!(cmd, Edit(_)) {
-                    *self.query_mut() = Draft::default();
-                    self.page = 0
+                    *self.query_mut() = Field::default();
+                    self.reset_scroll();
+                    self.release_rows(cx);
                 }
                 self.draft = Some(Draft::new(id, &text));
+                if matches!(cmd, Edit(_)) && !edited {
+                    return Ok(());
+                }
             }
             Preview(id) => {
                 self.clear_preview(cx);
-                return self.load(id, true, w, cx);
+                return self.load(id, None, cx);
             }
-            Copy(id) => return self.load(id, false, w, cx),
+            Copy(id) => {
+                if let Some(selection) = self.selected_clip(id) {
+                    clipboard::copy(native::hwnd(w), Clip::Text(selection.to_owned()))?;
+                    self.notice = Some(("已复制选中文字", false));
+                    return Ok(());
+                }
+                return self.load(id, Some(native::hwnd(w)), cx);
+            }
             CopyDraft => {
                 let text = self
                     .draft
                     .as_ref()
                     .context("便签不可用")?
+                    .field
                     .buffer
                     .value()
                     .to_owned();
@@ -562,28 +656,20 @@ impl Library {
                 return Ok(());
             }
         }
-        self.reload(cx);
-        if auto_select
-            && let Some(row) = self
-                .rows
-                .iter()
-                .find(|row| preferred == Some(row.item.id))
-                .or_else(|| self.rows.first())
-        {
-            let id = row.item.id;
-            if self.filter == Filter::Notes {
-                self.draft = Some(Draft::new(Some(id), &self.database()?.note(id)?))
-            } else {
-                self.load(id, true, w, cx)?
+        if matches!(cmd, FinishSearch) {
+            if self.search_task.is_none() {
+                self.open_selection(cx);
             }
+        } else {
+            self.reload(cx);
         }
         Ok(())
     }
 
     pub(super) fn flush(&mut self) -> Result<()> {
         if let Some(draft) = self.draft.as_mut() {
-            ensure!(draft.buffer.marked.is_none(), "请先完成输入法选词");
-            let text = draft.buffer.value();
+            ensure!(draft.field.buffer.marked.is_none(), "请先完成输入法选词");
+            let text = draft.field.buffer.value();
             if !text.trim().is_empty() && text != draft.saved {
                 let saved = self
                     .db
@@ -614,18 +700,30 @@ impl Launcher {
         if self.prompt.is_some() {
             return;
         }
+        let target = match cmd {
+            Command::Go(section) => Some(section),
+            Command::New | Command::FromClip(_) => Some(Section::Notes),
+            _ => None,
+        };
+        if plugins::CATALOG
+            .into_iter()
+            .any(|p| Some(p.section) == target && !p.enabled(&self.prefs))
+        {
+            return;
+        }
         if self.settings.visible {
             self.leave_settings(w, cx);
-            if let Command::Enter(plugin) = cmd
-                && self.library.open
-                && (self.library.filter == Filter::Notes) == (plugin.view == Filter::Notes)
+            if matches!(cmd, Command::Go(section) if self.library.section == section && section != Section::Home)
             {
                 return;
             }
         }
         self.guide = false;
         w.focus(&self.focus, cx);
-        let failed = self.library.execute(cmd, w, cx).is_err();
+        let failed = self.library.execute(cmd, &self.prefs, w, cx).is_err();
+        if !failed && matches!(cmd, Command::Go(Section::Market)) {
+            self.market = market::Market::default();
+        }
         if failed {
             self.library.notice = Some((
                 match cmd {
@@ -658,7 +756,7 @@ impl Launcher {
             }
             return;
         }
-        if key == "f" && mods.control {
+        if key == "f" && mods.control && self.library.section.is_library() {
             self.library_command(Command::Search, w, cx);
             return;
         }
@@ -669,10 +767,48 @@ impl Launcher {
         if e.is_held {
             return;
         }
+        if !self.library.searching
+            && let Some((id, PreviewContent::Text(field))) = &mut self.library.preview
+        {
+            match key {
+                "a" if mods.control => {
+                    field.select_all();
+                    self.library.notice = None;
+                    cx.notify();
+                    return;
+                }
+                "c" if mods.control && field.selected().is_some() => {
+                    let id = *id;
+                    self.library_command(Command::Copy(id), w, cx);
+                    return;
+                }
+                "escape" if field.selected().is_some() => {
+                    field.clear_selection();
+                    self.library.notice = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
             "escape" => self.library_command(Command::Back, w, cx),
-            "left" => self.library_command(Command::Prev, w, cx),
-            "right" => self.library_command(Command::Next, w, cx),
+            "pageup" | "pagedown" | "home" | "end" if self.library.section.is_library() => {
+                let scroll = &self.library.scroll[self.library.index()]
+                    .0
+                    .borrow()
+                    .base_handle;
+                let height = scroll.bounds().size.height;
+                let limit = scroll.max_offset().y;
+                let offset = match key {
+                    "pageup" => scroll.offset().y + height,
+                    "pagedown" => scroll.offset().y - height,
+                    "home" => px(0.),
+                    _ => -limit,
+                };
+                scroll.set_offset(gpui::point(px(0.), offset.clamp(-limit, px(0.))));
+                cx.notify();
+            }
             "f1" => self.start(w, cx),
             _ => {}
         }
@@ -719,6 +855,119 @@ fn button(
 }
 
 impl Launcher {
+    fn entry_rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let p = palette(cx);
+        let data = &mut self.library;
+        let notes = data.filter == Filter::Notes;
+        // GPUI measures row zero separately. Do not evict the viewport during that pass.
+        if range != (0..1) {
+            let keep = range.start.saturating_sub(6)..range.end + 6;
+            data.rows.retain(|i, row| {
+                let retained = *i == 0 || keep.contains(i);
+                if !retained && let Some(image) = row.image.take() {
+                    cx.drop_image(image, None);
+                }
+                retained
+            });
+        }
+        range
+            .map(|i| {
+                let key = data.keys[i];
+                let id = key.id;
+                if !data.rows.contains_key(&i) {
+                    let Ok(mut item) = data.database().and_then(|db| db.preview(data.filter, id))
+                    else {
+                        return div()
+                            .h(px(53.))
+                            .text_color(rgb(p.error))
+                            .child("无法读取此记录");
+                    };
+                    let image = item
+                        .thumbnail
+                        .take()
+                        .map(super::super::overlay::render_bitmap);
+                    data.rows.insert(i, Row { item, image });
+                }
+                let row = &data.rows[&i];
+                let item = &row.item;
+                let active = if notes {
+                    data.draft.as_ref().and_then(|d| d.id) == Some(id)
+                } else {
+                    data.preview.as_ref().is_some_and(|(i, _)| *i == id)
+                };
+                let mut stamp = div()
+                    .size(px(36.))
+                    .flex_none()
+                    .rounded(px(9.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(if notes { p.warning_bg } else { p.stage }));
+                stamp = if let Some(im) = &row.image {
+                    stamp.child(img(im.clone()).size(px(36.)).rounded(px(8.)))
+                } else if notes {
+                    stamp.child(icon(Icon::Note, 19., p.warning))
+                } else {
+                    stamp.child(icon(Icon::Text, 18., p.accent))
+                };
+                let cmd = if notes {
+                    Command::Edit(id)
+                } else {
+                    Command::Preview(id)
+                };
+                let title = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(p.text))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(item.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(item.time.clone()),
+                    );
+                div().h(px(53.)).child(
+                    div()
+                        .id(("entry", id as usize))
+                        .aria_label(if notes {
+                            "编辑便签"
+                        } else {
+                            "预览记录"
+                        })
+                        .aria_selected(active)
+                        .tab_index(20)
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .h(px(50.))
+                        .px(px(10.))
+                        .button(if active { p.selected } else { p.quiet })
+                        .focus_visible(|s| s.border_1().border_color(rgb(p.accent)))
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.library_command(cmd, w, cx)),
+                        )
+                        .child(stamp)
+                        .child(title)
+                        .when(key.pinned, |s| s.child(icon(Icon::Pin, 16., p.warning))),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn library_panel(
         &mut self,
         viewport: gpui::Size<gpui::Pixels>,
@@ -789,7 +1038,7 @@ impl Launcher {
             );
         }
         let field = self.field(true, cx);
-        let data = &self.library;
+        let data = &mut self.library;
         let mut top = div().flex().items_center().h(px(34.)).gap(px(4.)).child(
             div()
                 .flex_1()
@@ -873,86 +1122,24 @@ impl Launcher {
         }
         tabs = tabs
             .child(div().flex_1())
-            .child(format!("{} 条", data.total));
-        let mut list = div()
-            .id(("entries", data.page * 4 + data.filter as usize))
-            .flex()
-            .flex_col()
-            .gap(px(3.))
+            .child(format!("{} 条", data.keys.len()));
+        let scroll = &data.scroll[data.index()];
+        let list = div()
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
-        for row in &data.rows {
-            let item = &row.item;
-            let id = item.id;
-            let active = if notes {
-                data.draft.as_ref().and_then(|d| d.id) == Some(id)
-            } else {
-                data.preview.as_ref().is_some_and(|(i, _)| *i == id)
-            };
-            let mut stamp = div()
-                .size(px(36.))
-                .flex_none()
-                .rounded(px(9.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(if notes { p.warning_bg } else { p.stage }));
-            stamp = if let Some(im) = &row.image {
-                stamp.child(img(im.clone()).size(px(36.)).rounded(px(8.)))
-            } else if notes {
-                stamp.child(icon(Icon::Note, 19., p.warning))
-            } else {
-                stamp.child(icon(Icon::Text, 18., p.accent))
-            };
-            let cmd = if notes {
-                Command::Edit(id)
-            } else {
-                Command::Preview(id)
-            };
-            let title = div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(item.title.clone()),
+            .overflow_hidden()
+            .pr(px(12.))
+            .child(
+                uniform_list(
+                    ("entries", data.filter as usize),
+                    data.keys.len(),
+                    cx.processor(Self::entry_rows),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.muted))
-                        .child(item.time.clone()),
-                );
-            list = list.child(
-                div()
-                    .id(("entry", id as usize))
-                    .aria_label(if notes {
-                        "编辑便签"
-                    } else {
-                        "预览记录"
-                    })
-                    .aria_selected(active)
-                    .tab_index(20)
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .gap(px(10.))
-                    .rounded(px(10.))
-                    .h(px(50.))
-                    .px(px(10.))
-                    .button(if active { p.selected } else { p.quiet })
-                    .focus_visible(|s| s.border_1().border_color(rgb(p.accent)))
-                    .on_click(cx.listener(move |this, _, w, cx| this.library_command(cmd, w, cx)))
-                    .child(stamp)
-                    .child(title)
-                    .when(item.pinned, |s| s.child(icon(Icon::Pin, 16., p.warning))),
-            );
-        }
+                .track_scroll(scroll)
+                .size_full(),
+            )
+            .child(data.bar.render(scroll.0.borrow().base_handle.clone(), p));
         let mut bottom = div()
             .flex()
             .items_center()
@@ -963,29 +1150,7 @@ impl Launcher {
             .border_color(rgb(p.line))
             .text_color(rgb(p.muted))
             .text_size(px(12.));
-        if data.total > PAGE_SIZE {
-            let pages = data.total.div_ceil(PAGE_SIZE);
-            bottom = bottom
-                .when(data.page > 0, |s| {
-                    s.child(button(
-                        "上一页",
-                        Some(Icon::Previous),
-                        p.quiet,
-                        Command::Prev,
-                        cx,
-                    ))
-                })
-                .child(format!("{} / {}", data.page + 1, pages))
-                .when(data.page + 1 < pages, |s| {
-                    s.child(button(
-                        "下一页",
-                        Some(Icon::Next),
-                        p.quiet,
-                        Command::Next,
-                        cx,
-                    ))
-                });
-        } else if notes {
+        if notes {
             bottom = bottom
                 .child(icon(Icon::Note, 15., p.muted))
                 .child("输入后自动保存")
@@ -1065,7 +1230,11 @@ impl Launcher {
                 "编辑便签"
             }));
             if let Some(id) = draft.id {
-                let pinned = data.rows.iter().any(|r| r.item.id == id && r.item.pinned);
+                let pinned = data
+                    .keys
+                    .iter()
+                    .take_while(|k| k.pinned)
+                    .any(|k| k.id == id);
                 bar = bar
                     .child(button(
                         if pinned { "取消置顶" } else { "置顶" },
@@ -1105,13 +1274,18 @@ impl Launcher {
                 ))
                 .child(button("完成", None, p.primary, Command::Back, cx));
             pane.child(bar).child(self.editor_panel(cx))
-        } else if let Some((id, content)) = &data.preview {
+        } else if let Some((id, content)) = &mut data.preview {
             let text = matches!(content, PreviewContent::Text(_));
+            let selected = matches!(content, PreviewContent::Text(t) if t.selected().is_some());
             let bar = bar
                 .child(title(if text { "文字预览" } else { "图片预览" }))
-                .when(text, |s| {
+                .when(text && plugins::NOTES.enabled(&self.prefs), |s| {
                     s.child(button(
-                        "转为便签",
+                        if selected {
+                            "选段转为便签"
+                        } else {
+                            "转为便签"
+                        },
                         None,
                         p.secondary,
                         Command::FromClip(*id),
@@ -1125,7 +1299,19 @@ impl Launcher {
                     Command::Delete(*id),
                     cx,
                 ))
-                .child(button("复制", None, p.primary, Command::Copy(*id), cx));
+                .child(button(
+                    if selected {
+                        "复制选中"
+                    } else if text {
+                        "复制全文"
+                    } else {
+                        "复制"
+                    },
+                    None,
+                    p.primary,
+                    Command::Copy(*id),
+                    cx,
+                ));
             let frame = div()
                 .flex_1()
                 .min_h_0()
@@ -1133,15 +1319,11 @@ impl Launcher {
                 .p(px(21.))
                 .overflow_hidden();
             let body = match content {
-                PreviewContent::Text(t) => frame.child(
-                    div()
-                        .id(("clip-text", *id as usize))
-                        .size_full()
-                        .overflow_y_scroll()
-                        .text_size(px(15.))
-                        .line_height(px(25.))
-                        .child(t.clone()),
-                ),
+                PreviewContent::Text(field) => {
+                    frame
+                        .p(px(12.))
+                        .child(field.render(Kind::Preview, false, &self.focus, cx))
+                }
                 PreviewContent::Image(im) => {
                     let size = im.size(0);
                     let (x, y) = (size.width.0 as f32, size.height.0 as f32);
@@ -1156,11 +1338,21 @@ impl Launcher {
                     )
                 }
             };
-            pane.child(bar).child(body).child(status("剪贴板历史"))
+            pane.child(bar).child(body).child(status(if selected {
+                "Ctrl + C 复制选中内容  ·  Esc 取消选择"
+            } else if text {
+                "拖动选取文字  ·  Ctrl + A 全选"
+            } else {
+                "剪贴板历史"
+            }))
         } else {
             let label = if data.search_task.is_some() {
-                "正在搜索…"
-            } else if !data.rows.is_empty() {
+                if data.queries[data.index()].buffer.value().trim().is_empty() {
+                    "正在加载…"
+                } else {
+                    "正在搜索…"
+                }
+            } else if !data.keys.is_empty() {
                 if notes {
                     "选择便签进行编辑"
                 } else {

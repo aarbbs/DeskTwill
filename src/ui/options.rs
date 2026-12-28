@@ -18,6 +18,7 @@ pub(super) enum Closing {
 pub(super) struct Options {
     pub onboarded: bool,
     pub reviewed: Vec<String>,
+    pub plugins: std::collections::BTreeMap<String, bool>,
     pub closing: Closing,
     pub keys: [String; 6],
     pub capture: CaptureOptions,
@@ -45,6 +46,7 @@ impl Default for Options {
         Self {
             onboarded: false,
             reviewed: Vec::new(),
+            plugins: Default::default(),
             closing: Closing::Ask,
             keys: DEFAULTS.map(String::from),
             capture: CaptureOptions::default(),

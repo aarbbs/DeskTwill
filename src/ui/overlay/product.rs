@@ -3,75 +3,56 @@ use super::*;
 use crate::{ocr, output, video::Recording};
 use anyhow::{Result, ensure};
 
+use super::super::text_field::{Field, Kind};
+
 pub(super) enum Product {
     Video(Recording),
-    Text(Box<Editor>),
+    Text(Box<Field>),
 }
 
-#[derive(Default)]
-pub(super) struct TextViewport {
-    pub(super) rect: Option<Rect>,
-    rendered: Option<(u64, u32, Point)>,
-    line_height: i32,
-    limit: Point,
-    // Keep fractional physical pixels between high-resolution wheel events.
-    offset: gpui::Point<f32>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exit {
+    Back,
+    Close,
 }
 
-impl TextViewport {
-    fn origin(&self, r: Rect) -> Point {
-        Point::new(
-            r.x - self.offset.x.round() as i32,
-            r.y - self.offset.y.round() as i32,
-        )
-    }
-
-    fn update(&mut self, r: Rect, layout: &Layout, cursor: usize) {
-        self.line_height = layout.height;
-        self.limit = Point::new(
-            (layout.bounds.width() - r.width()).max(0),
-            (layout.bounds.height() - r.height()).max(0),
-        );
-        // Reveal the caret minimally on edits. A wheel event alone must never
-        // pull the viewport back to the insertion point.
-        let reveal = |offset: f32, pos: i32, space: i32, limit: i32| {
-            offset
-                .clamp((pos - space.max(0)) as f32, pos as f32)
-                .clamp(0., limit as f32)
-        };
-        let c = layout.caret(cursor);
-        self.offset.x = reveal(self.offset.x, c.x, r.width() - 2, self.limit.x);
-        self.offset.y = reveal(self.offset.y, c.y, r.height() - layout.height, self.limit.y);
-    }
-
-    fn scroll(&mut self, delta: gpui::ScrollDelta, scale: f32) -> bool {
-        let delta = delta.pixel_delta(px(self.line_height as f32 / scale));
-        let mut x = f32::from(delta.x) * scale;
-        let y = f32::from(delta.y) * scale;
-        // A single wide line is also browsable with a vertical mouse wheel.
-        if self.limit.y == 0 && x == 0. {
-            x = y;
-        }
-        let before = self.offset;
-        self.offset.x = (before.x - x).clamp(0., self.limit.x as f32);
-        self.offset.y = (before.y - y).clamp(0., self.limit.y as f32);
-        self.offset != before
-    }
+// Use explicit dimensions. Intrinsic image size can otherwise expand a GPUI flex item
+// past its clipping container before ObjectFit is applied.
+fn fit(source: (f32, f32), space: (f32, f32)) -> (f32, f32) {
+    let scale = (space.0 / source.0).min(space.1 / source.1);
+    (source.0 * scale, source.1 * scale)
 }
 
 impl Overlay {
+    pub(super) fn close_button(&self, side: f32, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let p = palette(cx);
+        div()
+            .id("close-overlay")
+            .aria_label("关闭")
+            .size(px(side))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .button(p.dismiss)
+            .tooltip(|_, cx| cx.new(|_| Tip("关闭")).into())
+            .child(icon(Icon::Close, 18., p.dismiss.fg))
+            .on_click(cx.listener(|this, _, w, cx| this.leave(Exit::Close, w, cx)))
+    }
+
     pub(super) fn set_product(&mut self, p: Product) {
-        self.discard = false;
+        self.discard = None;
         self.product = Some(p);
         self.review = Default::default();
-        self.ocr_view = Default::default();
+        self.expanded = false;
         self.error = None;
     }
     pub(super) fn start_ocr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.selection.chosen else {
             return;
         };
-        if self.busy || self.editor.composing() {
+        if self.busy || self.composing() || self.closing {
             return;
         }
         let b = match self.snap.bitmap.crop(&self.snap.scene, r) {
@@ -83,7 +64,7 @@ impl Overlay {
             }
         };
         self.busy = true;
-        let revision = self.editor.revision;
+        let previous = self.ocr_field().map(|d| d.buffer.value().to_owned());
         let ticket = self.ocr_ticket;
         self.error = None;
         let language = self.language;
@@ -91,7 +72,6 @@ impl Overlay {
             let _ = w.drop_image(old);
         }
         self.original = Some(render_bitmap(b.clone()));
-        let scale = w.scale_factor();
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = cx
@@ -105,31 +85,22 @@ impl Overlay {
                 this.busy = false;
                 match result {
                     Ok(value) => {
-                        if matches!(this.product, Some(Product::Text(_))) {
-                            if this.editor.revision != revision {
+                        if let Some(Product::Text(field)) = &mut this.product {
+                            let text = &mut field.buffer;
+                            if text.marked.is_some() || previous.as_deref() != Some(text.value()) {
                                 this.error = Some("编辑内容已变更，已保留现有文字".into());
-                            } else {
-                                this.ocr_tag = value.tag;
-                                let text = this.editor.text_mut().unwrap();
-                                text.select(0..text.value().len());
-                                text.replace(None, &value.text, false, None);
-                                text.move_to(0, false);
+                                cx.notify();
+                                return;
                             }
-                            cx.notify();
-                            return;
+                            text.select(0..text.value().len());
+                            text.replace(None, &value.text, false, None);
+                            text.move_to(0, false);
+                            field.reveal = true;
+                        } else {
+                            this.copied = false;
+                            this.set_product(Product::Text(Box::new(Field::new(&value.text))));
                         }
-                        let previous = std::mem::take(&mut this.editor);
-                        this.editor.tool = Tool::Text;
-                        this.editor.settings.font = 17;
-                        this.editor.settings.color = palette(cx).text;
-                        this.editor.begin(Point::default(), scale);
-                        let text = this.editor.text_mut().unwrap();
                         this.ocr_tag = value.tag;
-                        this.copied = false;
-                        text.replace(None, &value.text, false, None);
-                        text.finish();
-                        text.move_to(0, false);
-                        this.set_product(Product::Text(Box::new(previous)));
                     }
                     Err(e) => this.error = Some(e.to_string()),
                 }
@@ -138,26 +109,41 @@ impl Overlay {
         })
         .detach();
     }
-    pub(super) fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave(&mut self, exit: Exit, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing || self.live_session.is_some() {
+            return;
+        }
         self.review.stop();
-        if matches!(self.product, Some(Product::Video(_))) && !self.discard {
-            self.discard = true;
-            self.error = Some("再次确认将删除这段未保存的视频，也可直接保存".into());
+        if matches!(self.product, Some(Product::Video(_))) && self.discard != Some(exit) {
+            self.discard = Some(exit);
+            self.error = Some(
+                match exit {
+                    Exit::Close => "录屏尚未保存。再次关闭会丢弃视频，也可先保存 MP4。",
+                    Exit::Back => "再次确认将删除这段未保存的视频，也可直接保存",
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
-        self.discard = false;
-        self.review = Default::default();
-        if let Some(Product::Text(previous)) = self.product.take() {
-            self.editor = *previous;
+        if self.busy && self.mode == Mode::Ocr {
+            self.ocr_ticket += 1;
+            self.busy = false;
         }
+        if exit == Exit::Close {
+            self.command(Action::Cancel, w, cx);
+            return;
+        }
+        self.discard = None;
+        self.review = Default::default();
+        self.product = None;
         if let Some(old) = self.product_image.take() {
             let _ = w.drop_image(old);
         }
         if let Some(old) = self.original.take() {
             let _ = w.drop_image(old);
         }
-        self.ocr_view = Default::default();
+        self.expanded = false;
         self.error = None;
         self.selecting_text = false;
         cx.notify();
@@ -168,12 +154,12 @@ impl Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.discard = false;
+        self.discard = None;
         self.error = None;
         self.review.stop();
         let h = native::hwnd(w);
         let Some(p) = &self.product else { return };
-        if self.closing || self.busy || self.editor.composing() {
+        if self.closing || self.busy || self.composing() {
             return;
         }
         #[cfg(all(test, feature = "visual-tests"))]
@@ -204,11 +190,11 @@ impl Overlay {
                     rec.save(&path)?;
                     Ok(Some("录屏已保存为 MP4"))
                 }
-                Product::Text(_) => {
+                Product::Text(field) => {
                     if action != Action::Copy {
                         return Ok(None);
                     }
-                    let text = self.editor.writing().unwrap().0.value();
+                    let text = field.buffer.value();
                     ensure!(!text.trim().is_empty(), "识别结果为空");
                     #[cfg(not(test))]
                     output::copy_text(h, text)?;
@@ -248,93 +234,87 @@ impl Overlay {
         cx.notify();
     }
 
-    fn text_image(&mut self, r: Rect, p: &Palette) -> Result<Bitmap> {
-        let (b, _, px) = self.editor.writing().unwrap();
-        let view = &mut self.ocr_view;
-        if view.rect != Some(r)
-            || view
-                .rendered
-                .is_none_or(|(rev, ..)| rev != self.editor.revision)
-        {
-            let layout = Layout::new(Point::default(), b.value(), px)?;
-            view.update(r, &layout, b.cursor());
-        }
-        let origin = view.origin(r);
-        let mut image = Bitmap {
-            width: r.width() as u32,
-            height: r.height() as u32,
-            bytes: bgra(p.panel).repeat(r.width() as usize * r.height() as usize),
-        };
-        annotation::sample_text(&mut image, r, origin, b.value(), px, p.text)?;
-        self.editor.set_text_origin(origin);
-        view.rect = Some(r);
-        view.rendered = Some((self.editor.revision, p.text, origin));
-        Ok(image)
-    }
     pub(super) fn render_product(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let m = self.map(w);
         let monitor = self.snap.scene.monitor(self.anchor);
-        let title = format!("提取文字   ·   {}", self.ocr_tag);
-        let width = (monitor.width() as f32 / m.scale - 28.).min(720.);
-        let height = (monitor.height() as f32 / m.scale - 28.).min(560.);
-        let x = m.x(monitor.x) + (monitor.width() as f32 / m.scale - width) / 2.;
-        let y = m.y(monitor.y) + (monitor.height() as f32 / m.scale - height) / 2.;
-        let source_h = (height * 0.35).min(196.);
-        let r = Rect::between(
-            m.physical(x + 24., y + 66. + source_h),
-            m.physical(x + width - 22., y + height - 78.),
-        );
-        // The OCR editor is a rasterized UI element, unlike the source image above it.
-        let revision = (self.editor.revision, p.text, self.ocr_view.origin(r));
-        if self.ocr_view.rect != Some(r) || self.ocr_view.rendered != Some(revision) {
-            if let Some(old) = self.product_image.take() {
-                let _ = w.drop_image(old);
-            }
-            match self.text_image(r, p) {
-                Ok(b) => self.product_image = Some(render_bitmap(b)),
-                Err(e) => self.error = Some(e.to_string()),
-            }
-        }
+        let sw = monitor.width() as f32 / m.scale;
+        let sh = monitor.height() as f32 / m.scale;
+        let width = (sw - 28.).min(if self.expanded { 1440. } else { 880. });
+        let height = (sh - 28.).min(if self.expanded { 1040. } else { 620. });
+        let x = m.x(monitor.x) + (sw - width) / 2.;
+        let y = m.y(monitor.y) + (sh - height) / 2.;
+        let inner = width - 36.;
+        let source_h = if self.expanded {
+            height - 84.
+        } else {
+            (height * 0.36).round()
+        };
         let can_copy = !self.busy
-            && !self.editor.composing()
+            && !self.composing()
             && self
-                .editor
-                .writing()
-                .is_some_and(|(text, _, _)| !text.value().trim().is_empty());
-        let button = |label: &'static str, action: Action| {
-            let cancel = action == Action::Cancel;
+                .ocr_field()
+                .is_some_and(|f| !f.buffer.value().trim().is_empty());
+        let chip = |label: &'static str| {
             div()
                 .id(label)
-                .h(px(35.))
-                .px(px(15.))
+                .aria_label(label)
                 .rounded(px(8.))
+                .px(px(12.))
+                .h(px(34.))
                 .flex()
                 .items_center()
-                .text_size(px(14.))
-                .button(if cancel {
-                    p.secondary
-                } else if can_copy {
-                    p.primary
-                } else {
-                    p.disabled
-                })
-                .when(cancel || can_copy, |s| {
-                    s.on_click(cx.listener(move |this, _, w, cx| {
-                        if action == Action::Cancel {
-                            if this.busy {
-                                this.command(Action::Cancel, w, cx);
-                                return;
-                            }
-                            this.back(w, cx);
-                            this.selection.reset();
-                        } else {
-                            this.publish_product(action, w, cx)
-                        }
-                    }))
-                })
+                .button(if self.busy { p.disabled } else { p.secondary })
                 .child(label)
         };
+        let toggle =
+            |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if !this.composing() && !this.closing {
+                    this.expanded = !this.expanded;
+                    cx.notify();
+                }
+            };
+        let mut header = at(x + 18., y, inner, 64.)
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(icon(Icon::Scan, 22., p.accent))
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if self.expanded {
+                        "原图"
+                    } else {
+                        "提取文字"
+                    }),
+            )
+            .when(width > 560., |s| {
+                s.child(
+                    div()
+                        .text_color(rgb(p.muted))
+                        .text_size(px(13.))
+                        .child(self.ocr_tag.clone()),
+                )
+            })
+            .child(div().flex_1());
+        if self.expanded {
+            header = header.child(chip("返回编辑").on_click(cx.listener(toggle)));
+        } else {
+            header = header
+                .child(
+                    chip(self.language.label()).on_click(cx.listener(|this, _, _, cx| {
+                        if !this.busy {
+                            this.language = this.language.next();
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    chip(if self.busy { "识别中…" } else { "重试" })
+                        .on_click(cx.listener(|this, _, w, cx| this.start_ocr(w, cx))),
+                );
+        }
         let mut root = div()
             .relative()
             .size_full()
@@ -343,6 +323,7 @@ impl Overlay {
             .font(ui_font())
             .text_size(px(14.))
             .line_height(px(21.))
+            .text_color(rgb(p.text))
             .on_key_down(cx.listener(Self::key))
             .child(
                 img(self.image.clone())
@@ -350,164 +331,158 @@ impl Overlay {
                     .size_full()
                     .object_fit(ObjectFit::Fill),
             )
-            .child(div().absolute().size_full().bg(rgba(0x081d2aba)))
+            .child(div().absolute().size_full().bg(rgba(0x0c1025c9)))
             .child(
                 at(x, y, width, height)
+                    .rounded(px(18.))
                     .bg(rgb(p.panel))
-                    .rounded(px(16.))
                     .shadow_lg(),
             )
-            .child(
-                at(x + 22., y + 12., width - 44., 36.)
-                    .text_color(rgb(p.text))
-                    .flex()
-                    .items_center()
-                    .text_size(px(17.))
-                    .line_height(px(25.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                at(
-                    x + 15.,
-                    y + 54. + source_h,
-                    width - 30.,
-                    height - 124. - source_h,
-                )
-                .rounded(px(7.))
-                .border_1()
-                .border_color(rgb(p.line))
-                .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, w, cx| {
-                    if !this.closing && this.ocr_view.scroll(e.delta, w.scale_factor()) {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .bg(rgb(p.panel)),
+            .child(header.child(self.close_button(34., cx)));
+        if let Some(original) = &self.original {
+            let size = original.size(0);
+            let (iw, ih) = fit(
+                (size.width.0 as f32, size.height.0 as f32),
+                ((inner - 24.).max(1.), (source_h - 24.).max(1.)),
             );
-        if let Some(image) = &self.product_image {
-            root = root.child(
-                img(image.clone())
-                    .absolute()
-                    .left(px(m.x(r.x)))
-                    .top(px(m.y(r.y)))
-                    .w(px(r.width() as f32 / m.scale))
-                    .h(px(r.height() as f32 / m.scale))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        {
-            if let Some(original) = &self.original {
-                root = root.child(
-                    at(x + 15., y + 54., width - 30., source_h - 10.)
-                        .bg(rgb(p.stage))
-                        .rounded(px(9.))
-                        .overflow_hidden()
-                        .child(
-                            img(original.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                );
-            }
-            let chip = |label: &'static str| {
-                div()
-                    .id(label)
-                    .rounded(px(7.))
-                    .px(px(11.))
-                    .h(px(32.))
-                    .flex()
-                    .items_center()
-                    .button(if self.busy { p.disabled } else { p.secondary })
-                    .child(label)
+            let label = if self.expanded {
+                "返回编辑"
+            } else {
+                "放大原图"
             };
             root = root.child(
-                at(x + width - 197., y + 14., 182., 32.)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        chip(self.language.label()).on_click(cx.listener(|this, _, _, cx| {
-                            if !this.busy {
-                                this.language = this.language.next();
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        chip(if self.busy { "识别中" } else { "重试" })
-                            .on_click(cx.listener(|this, _, w, cx| this.start_ocr(w, cx))),
-                    ),
-            );
-            if width > 478. {
-                root = root.child(
-                    at(x + 22., y + height - 55., 244., 38.)
-                        .text_size(px(14.))
-                        .text_color(rgb(p.muted))
-                        .flex()
-                        .items_center()
-                        .child("对照原图编辑，Ctrl + Z 撤销"),
-                );
-            }
-            if self.copied {
-                return root.child(
-                    at(x + 18., y + height - 58., width - 36., 42.)
-                        .rounded(px(8.))
-                        .bg(rgb(p.success_bg))
-                        .text_color(rgb(p.success))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child("已复制到剪贴板"),
-                );
-            }
-            root = self
-                .text_overlay(root, r, m, cx)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                        let p = this.point(w, e.position);
-                        if r.contains(p)
-                            && !this.editor.composing()
-                            && let Some(l) = this.layout()
-                        {
-                            this.editor
-                                .text_mut()
-                                .unwrap()
-                                .move_to(l.index(p), e.modifiers.shift);
-                            this.selecting_text = true;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_move(cx.listener(Self::motion))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.selecting_text = false),
-                );
-        }
-        if let Some(error) = &self.error {
-            root = root.child(
-                at(x + 15., y + height - 102., width - 30., 32.)
-                    .bg(rgb(p.error_bg))
-                    .rounded(px(8.))
-                    .text_color(rgb(p.error))
+                at(x + 18., y + 64., inner, source_h)
+                    .id("ocr-source")
+                    .aria_label(label)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(14.))
-                    .child(error.clone()),
+                    .bg(rgb(p.base))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(p.accent)))
+                    .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
+                    .on_click(cx.listener(toggle))
+                    .child(
+                        img(original.clone())
+                            .flex_none()
+                            .w(px(iw))
+                            .h(px(ih))
+                            .object_fit(ObjectFit::Contain),
+                    ),
             );
         }
+        if self.expanded {
+            return root;
+        }
+        let Some(Product::Text(field)) = &mut self.product else {
+            unreachable!()
+        };
+        let count = field.buffer.value().chars().count();
+        let body = field.render(Kind::Ocr, !self.closing, &self.focus, cx);
+        let top = 64. + source_h + 46.;
+        root = root
+            .child(
+                at(x + 20., y + top - 44., inner - 4., 44.)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("识别结果"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(p.muted))
+                            .text_size(px(12.))
+                            .child(format!("{count} 字符")),
+                    )
+                    .child(
+                        div()
+                            .id("expand-source")
+                            .button(p.quiet)
+                            .px(px(8.))
+                            .h(px(30.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .child(icon(Icon::Search, 15., p.muted))
+                            .child("放大原图")
+                            .on_click(cx.listener(toggle)),
+                    ),
+            )
+            .child(at(x + 18., y + top, inner, height - top - 70.).child(body));
+        let footer = at(x + 18., y + height - 66., inner, 62.)
+            .flex()
+            .items_center()
+            .gap(px(9.));
+        if self.copied {
+            return root.child(
+                footer
+                    .justify_center()
+                    .text_color(rgb(p.success))
+                    .child("已复制到剪贴板"),
+            );
+        }
+        let hint = div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(13.))
+            .when(self.error.is_some(), |s| {
+                s.rounded(px(8.)).bg(rgb(p.error_bg)).p(px(6.))
+            })
+            .text_color(rgb(if self.error.is_some() {
+                p.error
+            } else {
+                p.muted
+            }))
+            .child(self.error.clone().unwrap_or_else(|| {
+                if width > 530. && !field.editing() {
+                    "点击识别结果定位光标，或按方向键开始编辑".into()
+                } else if width > 530. {
+                    "Ctrl + Z 撤销修改".into()
+                } else {
+                    String::new()
+                }
+            }));
         root.child(
-            at(x + 15., y + height - 56., width - 30., 40.)
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .child(button("重选", Action::Cancel))
-                .child(button("复制文字", Action::Copy)),
+            footer
+                .child(hint)
+                .child(chip("重选").on_click(cx.listener(|this, _, w, cx| {
+                    if !this.busy && !this.composing() {
+                        this.leave(Exit::Back, w, cx);
+                        this.selection.reset();
+                    }
+                })))
+                .child(
+                    div()
+                        .id("复制文字")
+                        .aria_label("复制文字")
+                        .h(px(36.))
+                        .px(px(16.))
+                        .rounded(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .button(if can_copy { p.primary } else { p.disabled })
+                        .when(can_copy, |s| {
+                            s.on_click(cx.listener(|this, _, w, cx| {
+                                this.publish_product(Action::Copy, w, cx)
+                            }))
+                        })
+                        .child(icon(
+                            Icon::Copy,
+                            16.,
+                            if can_copy {
+                                p.primary.fg
+                            } else {
+                                p.disabled.fg
+                            },
+                        ))
+                        .child("复制文字"),
+                ),
         )
     }
 }
@@ -515,48 +490,13 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ScrollDelta, point};
 
     #[test]
-    fn wheel_scrolls_without_moving_the_caret_and_clicks_use_the_visible_row() {
-        let body = "首行\n第二行\n第三行\n末行";
-        let layout = Layout::new(Point::default(), body, 17).unwrap();
-        let h = layout.height;
-        let r = Rect::new(-400, 100, -150, 100 + 2 * h + 5);
-        let mut view = TextViewport::default();
-        view.update(r, &layout, 0);
-        let lines = |n| ScrollDelta::Lines(point(0., n));
-        assert!(!view.scroll(lines(1.), 1.5));
-        assert!(view.scroll(lines(-1.), 1.5));
-        assert_eq!(view.origin(r), Point::new(r.x, r.y - h));
-        let visible = Layout::new(view.origin(r), body, 17).unwrap();
-        let click = visible.index(Point::new(r.x, r.y + 1));
-        assert_eq!(click, "首行\n".len());
-        view.update(r, &layout, click);
-        assert_eq!(view.origin(r), Point::new(r.x, r.y - h));
-        assert!(view.scroll(lines(-100.), 1.5));
-        assert_eq!(view.origin(r).y + layout.bounds.height(), r.bottom);
-        assert!(!view.scroll(lines(-1.), 1.5));
-        view.update(r, &layout, 0);
-        assert_eq!(view.origin(r).y, r.y);
-        view.update(r, &layout, body.len());
-        assert_eq!(view.origin(r).y + layout.bounds.height(), r.bottom);
-    }
-
-    #[test]
-    fn wheel_accumulates_pixels_and_resets_when_text_fits() {
-        let r = Rect::new(30, 20, 140, 100);
-        let mut view = TextViewport::default();
-        let layout = Layout::new(Point::default(), &"宽".repeat(50), 17).unwrap();
-        view.update(r, &layout, 0);
-        for _ in 0..4 {
-            view.scroll(ScrollDelta::Pixels(point(px(0.), px(-0.125))), 2.);
+    fn whole_crop_fits_both_wide_and_tall_previews() {
+        for (w, h) in [(560., 180.), (99., 4096.), (4096., 84.), (288., 288.)] {
+            let (x, y) = fit((w, h), (820., 199.));
+            assert!(x <= 820.01 && y <= 199.01);
+            assert!((x / y - w / h).abs() < 0.001);
         }
-        assert_eq!(view.origin(r), Point::new(r.x - 1, r.y));
-        assert!(view.scroll(ScrollDelta::Lines(point(-100., 0.)), 2.));
-        assert_eq!(view.origin(r).x + layout.bounds.width(), r.right);
-        view.update(r, &Layout::new(Point::default(), "短", 17).unwrap(), 0);
-        assert_eq!(view.origin(r), Point::new(r.x, r.y));
-        assert!(!view.scroll(ScrollDelta::Lines(point(-1., -1.)), 2.));
     }
 }

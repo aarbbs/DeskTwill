@@ -21,29 +21,52 @@ pub(super) const HISTORY: Consent = Consent {
 };
 
 pub(super) struct Plugin {
+    pub id: &'static str,
     pub title: &'static str,
+    pub description: &'static str,
     pub icon: Icon,
-    pub view: Filter,
-    pub shortcut: usize,
-    pub quick: fn() -> Command,
+    pub section: Section,
+    default_enabled: bool,
+    pub shortcut: Option<(usize, Command)>,
     pub consent: Option<Consent>,
     load: fn(&mut Library, &mut Context<Launcher>) -> Result<()>,
 }
+impl Plugin {
+    pub fn colors(&self, p: &Palette) -> (u32, u32) {
+        match self.section {
+            Section::Notes => (p.warning, p.warning_bg),
+            Section::History => (p.success, p.success_bg),
+            _ => (p.accent, p.stage),
+        }
+    }
+
+    pub fn enabled(&self, prefs: &Options) -> bool {
+        prefs
+            .plugins
+            .get(self.id)
+            .copied()
+            .unwrap_or(self.default_enabled)
+    }
+}
 pub(super) static NOTES: Plugin = Plugin {
+    id: "notes",
     title: "便签",
+    description: "随手记下想法，自动保存到本机，支持搜索和置顶。",
     icon: Icon::Note,
-    view: Filter::Notes,
-    shortcut: 5,
-    quick: || Command::New,
+    section: Section::Notes,
+    default_enabled: true,
+    shortcut: Some((5, Command::New)),
     consent: None,
     load: |_, _| Ok(()),
 };
 pub(super) static CLIPS: Plugin = Plugin {
+    id: "clipboard",
     title: "剪贴板",
+    description: "查找并复用复制过的文字和图片。记录内容需单独授权。",
     icon: Icon::History,
-    view: Filter::All,
-    shortcut: 4,
-    quick: || Command::Enter(&CLIPS),
+    section: Section::History,
+    default_enabled: true,
+    shortcut: Some((4, Command::Go(Section::History))),
     consent: Some(HISTORY),
     load: |library, cx| {
         if library.database()?.recording()?.is_some() {
@@ -52,11 +75,29 @@ pub(super) static CLIPS: Plugin = Plugin {
         Ok(())
     },
 };
-pub(super) const DEFAULTS: [&Plugin; 2] = [&NOTES, &CLIPS];
+pub(super) static COUNTER: Plugin = Plugin {
+    id: "text-count",
+    title: "字数统计",
+    description: "输入或粘贴文本，实时统计字符、行数和 UTF-8 字节数。",
+    icon: Icon::Text,
+    section: Section::Counter,
+    default_enabled: false,
+    shortcut: None,
+    consent: None,
+    load: |_, _| Ok(()),
+};
+pub(super) const CATALOG: [&Plugin; 3] = [&NOTES, &CLIPS, &COUNTER];
 
-pub(super) fn load(library: &mut Library, cx: &mut Context<Launcher>) -> Result<()> {
-    let prefs = Options::load(library.database()?).unwrap_or_default();
-    for plugin in DEFAULTS {
+pub(super) fn active(prefs: &Options) -> impl Iterator<Item = &'static Plugin> {
+    CATALOG.into_iter().filter(|p| p.enabled(prefs))
+}
+
+pub(super) fn load(
+    library: &mut Library,
+    prefs: &Options,
+    cx: &mut Context<Launcher>,
+) -> Result<()> {
+    for plugin in active(prefs) {
         // The legacy v1 checkbox was already an explicit grant. Any new
         // scope needs its own review before its service may be started.
         if plugin.consent.is_none_or(|c| {
@@ -69,8 +110,7 @@ pub(super) fn load(library: &mut Library, cx: &mut Context<Launcher>) -> Result<
     Ok(())
 }
 pub(super) fn pending(prefs: &Options) -> Option<Consent> {
-    DEFAULTS
-        .into_iter()
+    active(prefs)
         .filter_map(|p| p.consent)
         .find(|p| !prefs.reviewed.iter().any(|old| old == p.scope))
 }
@@ -80,11 +120,32 @@ mod tests {
     #[test]
     fn loading_views_never_implies_read_access() {
         let mut p = Options::default();
-        assert_eq!(DEFAULTS[0].title, "便签");
-        assert!(DEFAULTS[0].consent.is_none());
+        assert!(NOTES.enabled(&p) && CLIPS.enabled(&p) && !COUNTER.enabled(&p));
+        assert!(NOTES.consent.is_none());
         assert_eq!(pending(&p).unwrap().scope, HISTORY.scope);
         p.reviewed.push(HISTORY.scope.to_owned());
         assert!(pending(&p).is_none());
-        assert_ne!(DEFAULTS[0].shortcut, DEFAULTS[1].shortcut);
+        assert_ne!(NOTES.shortcut.unwrap().0, CLIPS.shortcut.unwrap().0);
+    }
+    #[test]
+    fn plugin_choices_survive_restart_without_granting_access() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::store::Store::open(dir.path())?;
+        db.put("desktop.v1", r#"{"onboarded":true}"#)?;
+        let mut prefs = Options::load(&db)?;
+        assert_eq!(active(&prefs).count(), 2);
+        prefs.plugins.insert(CLIPS.id.into(), false);
+        prefs.plugins.insert(COUNTER.id.into(), true);
+        prefs.save(&db)?;
+        let mut prefs = Options::load(&db)?;
+        assert!(pending(&prefs).is_none());
+        assert_eq!(
+            active(&prefs).map(|p| p.id).collect::<Vec<_>>(),
+            [NOTES.id, COUNTER.id]
+        );
+        prefs.plugins.insert(CLIPS.id.into(), true);
+        assert_eq!(pending(&prefs).unwrap().scope, HISTORY.scope);
+        assert!(db.recording()?.is_none());
+        Ok(())
     }
 }

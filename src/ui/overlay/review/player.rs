@@ -9,7 +9,7 @@ impl Overlay {
         let Some(Product::Video(r)) = &self.product else {
             return;
         };
-        self.discard = false;
+        self.discard = None;
         self.error = None;
         self.review.stop();
         self.review.frame = frame.min(r.frames - 1);

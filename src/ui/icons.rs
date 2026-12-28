@@ -3,6 +3,7 @@ use gpui::{Svg, prelude::*, px, rgb, svg};
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Home,
     Grid,
     Settings,
     Search,
@@ -11,8 +12,6 @@ pub enum Icon {
     Pin,
     Trash,
     Plus,
-    Next,
-    Previous,
     Mark,
     Roll,
     Film,
@@ -47,6 +46,7 @@ pub enum Icon {
 
 pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
     let d = match glyph {
+        Icon::Home => "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1z",
         Icon::Grid => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
         Icon::Settings => {
             "M10 2h4l.7 2.6 2.2 1.3 2.6-.7 2 3.5-1.9 2v2.6l1.9 2-2 3.5-2.6-.7-2.2 1.3L14 22h-4l-.7-2.6-2.2-1.3-2.6.7-2-3.5 1.9-2v-2.6l-1.9-2 2-3.5 2.6.7 2.2-1.3ZM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0"
@@ -61,8 +61,6 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
             "M3 6H21M9 6V3H15V6M6 6L7 20Q7 21 8 21H16Q17 21 17 20L18 6M10 10V17M14 10V17"
         }
         Icon::Plus => "M5 12H19M12 5V19",
-        Icon::Next => "M9 5L16 12L9 19",
-        Icon::Previous => "M15 5L8 12L15 19",
         Icon::Back => "M20 12H4M11 5L4 12L11 19",
         Icon::Play => "M6 4L20 12L6 20Z",
         Icon::Pause => "M8 5V19M16 5V19",

@@ -1,5 +1,10 @@
 //! Route IME composition and edits to the text draft, never to screenshot shortcuts.
+use super::super::{
+    caret::{self, Caret},
+    text_field::{Field, FieldHost},
+};
 use super::*;
+use crate::annotation::text::Buffer;
 use gpui::{Bounds, ElementInputHandler, EntityInputHandler, UTF16Selection, canvas, point, size};
 use std::ops::Range;
 
@@ -11,13 +16,55 @@ fn history_key(key: &str, ctrl: bool, shift: bool) -> Option<bool> {
     }
 }
 
+impl FieldHost for Overlay {
+    fn focus_field(&mut self, _: bool, _: &mut Context<Self>) -> bool {
+        !self.closing && !self.expanded && !self.composing()
+    }
+    fn active_field(&mut self) -> Option<&mut Field> {
+        match &mut self.product {
+            Some(Product::Text(field)) => Some(field),
+            _ => None,
+        }
+    }
+}
+
 impl Overlay {
+    pub(super) fn ocr_field(&self) -> Option<&Field> {
+        match &self.product {
+            Some(Product::Text(field)) => Some(field),
+            _ => None,
+        }
+    }
+
+    fn input(&self) -> Option<&Buffer> {
+        match &self.product {
+            Some(Product::Text(field)) => field.editing().then_some(&field.buffer),
+            Some(Product::Video(_)) => None,
+            None => self.editor.writing().map(|(b, ..)| b),
+        }
+    }
+
+    fn input_mut(&mut self) -> Option<&mut Buffer> {
+        match &mut self.product {
+            Some(Product::Text(field)) => field.editing().then_some(&mut field.buffer),
+            Some(Product::Video(_)) => None,
+            None => self.editor.text_mut(),
+        }
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.input().is_some_and(|b| b.marked.is_some())
+    }
+
     pub(super) fn layout(&self) -> Option<Layout> {
         let (b, origin, font) = self.editor.writing()?;
         Layout::new(origin, b.value(), font).ok()
     }
 
-    fn text_changed(&self, w: &Window, cx: &mut Context<Self>) {
+    fn text_changed(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field() {
+            field.reveal = true;
+        }
         w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -33,9 +80,16 @@ impl Overlay {
         }
         let mods = e.keystroke.modifiers;
         let (ctrl, shift) = (mods.control, mods.shift);
-        if self.editor.composing() {
+        if self.expanded {
+            if k == "escape" && !e.is_held {
+                self.expanded = false;
+                cx.notify();
+            }
+            return;
+        }
+        if self.composing() {
             if k == "escape" {
-                self.editor.text_mut().unwrap().clear_mark(true);
+                self.input_mut().unwrap().clear_mark(true);
                 self.text_changed(w, cx);
             }
             return;
@@ -132,7 +186,7 @@ impl Overlay {
         if self.product.is_some() {
             if k == "escape" {
                 if !e.is_held {
-                    self.back(w, cx);
+                    self.leave(Exit::Back, w, cx);
                 }
                 return;
             }
@@ -144,6 +198,17 @@ impl Overlay {
                 }
                 return;
             }
+            if let Some(field) = self.active_field() {
+                match field.edit_key(e, false, w, cx) {
+                    Ok(true) => self.text_changed(w, cx),
+                    Ok(false) => {}
+                    Err(msg) => {
+                        self.error = Some(msg.into());
+                        cx.notify();
+                    }
+                }
+            }
+            return;
         } else if self.mode != Mode::Shot && !matches!(k, "escape" | "tab") {
             return;
         }
@@ -247,7 +312,7 @@ impl Overlay {
         m: Mapping,
         cx: &Context<Self>,
     ) -> Div {
-        let Some((b, _, _)) = self.editor.writing() else {
+        let Some((b, _, font)) = self.editor.writing() else {
             return root;
         };
         let colors = palette(cx);
@@ -314,20 +379,34 @@ impl Overlay {
                 );
             }
         }
-        let (x, y, line_height) = if self.ocr_view.rect.is_some() {
-            let Some(a) =
-                r.intersection(Rect::new(caret.x, caret.y, caret.x + 1, caret.y + l.height))
-            else {
-                return root;
-            };
-            (m.x(a.x), m.y(a.y), a.height() as f32 / m.scale)
-        } else {
-            let x = m.x(caret.x.clamp(r.x, r.right - 1));
-            let y = m.y(caret.y.clamp(r.y, (r.bottom - l.height).max(r.y)));
-            (x, y, line_height)
-        };
-        root.child(at(x - 1., y, 4., line_height).bg(rgba((colors.panel << 8) | 0xb0)))
-            .child(at(x, y, 2., line_height).bg(rgb(colors.accent)))
+        let x = m.x(caret.x.clamp(r.x, r.right - 1));
+        let y = m.y(caret.y.clamp(r.y, (r.bottom - l.height).max(r.y)));
+        let font_size = px(font as f32 / m.scale);
+        let indicator = Caret::for_buffer(b, self.editor.revision);
+        let target = self.focus.clone();
+        root.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, cx| {
+                    if target.is_focused(w) && indicator.visible(w, cx) {
+                        let line = caret::anchor(w, point(px(x), px(y)), bounds, px(line_height));
+                        let stem = caret::stem(w, line, font_size);
+                        // Only annotations need a contrast edge over arbitrary image pixels.
+                        let halo = stem.dilate(px(1. / w.scale_factor())).intersect(&bounds);
+                        w.paint_quad(
+                            gpui::fill(halo, rgba((colors.panel << 8) | 0xd0))
+                                .corner_radii(halo.size.width / 2.),
+                        );
+                        caret::paint(w, stem, colors.caret);
+                    }
+                },
+            )
+            .absolute()
+            .left(px(m.x(r.x)))
+            .top(px(m.y(r.y)))
+            .w(px(r.width() as f32 / m.scale))
+            .h(px(r.height() as f32 / m.scale)),
+        )
     }
 }
 
@@ -339,7 +418,7 @@ impl EntityInputHandler for Overlay {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let (b, _, _) = self.editor.writing()?;
+        let b = self.input()?;
         let r = b.bytes(range);
         *actual = Some(b.utf16(r.clone()));
         Some(b.value()[r].to_owned())
@@ -350,28 +429,31 @@ impl EntityInputHandler for Overlay {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let (b, _, _) = self.editor.writing()?;
+        let b = self.input()?;
         Some(UTF16Selection {
             range: b.utf16(b.selection()),
             reversed: b.reversed(),
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(b) = self.editor.text_mut() {
+        if let Some(b) = self.input_mut() {
             b.select(b.bytes(r));
+            if let Some(field) = self.active_field() {
+                field.reveal = true;
+            }
             w.notify_text_selection_changed(&self.focus);
             cx.notify();
         }
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.editor.writing()?.0.value().encode_utf16().count())
+        Some(self.input()?.value().encode_utf16().count())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let (b, _, _) = self.editor.writing()?;
+        let b = self.input()?;
         Some(b.utf16(b.marked.clone()?))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(b) = self.editor.text_mut() {
+        if let Some(b) = self.input_mut() {
             b.clear_mark(false);
             self.text_changed(w, cx);
         }
@@ -383,7 +465,7 @@ impl EntityInputHandler for Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(b) = self.editor.text_mut() {
+        if let Some(b) = self.input_mut() {
             b.replace(r, s, false, None);
             self.text_changed(w, cx);
         }
@@ -396,7 +478,7 @@ impl EntityInputHandler for Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(b) = self.editor.text_mut() {
+        if let Some(b) = self.input_mut() {
             b.replace(r, s, true, sel);
             self.text_changed(w, cx);
         }
@@ -409,12 +491,14 @@ impl EntityInputHandler for Overlay {
         _: &mut Context<Self>,
     ) -> Option<Bounds<gpui::Pixels>> {
         let m = self.map(w);
-        let b = self.editor.writing()?.0;
+        let b = self.input()?;
+        if let Some(field) = self.ocr_field() {
+            return field.caret(b.bytes(r).start, w);
+        }
         let l = self.layout()?;
         let p = self
-            .ocr_view
-            .rect
-            .or(self.selection.chosen)?
+            .selection
+            .chosen?
             .clamp_boundary(l.caret(b.bytes(r).start));
         Some(Bounds::new(
             point(px(m.x(p.x)), px(m.y(p.y))),
@@ -427,11 +511,15 @@ impl EntityInputHandler for Overlay {
         w: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let n = self.layout()?.index(self.point(w, p));
-        Some(self.editor.writing()?.0.utf16(n..n).start)
+        let n = if let Some(field) = self.ocr_field() {
+            field.index(p)
+        } else {
+            self.layout()?.index(self.point(w, p))
+        };
+        Some(self.input()?.utf16(n..n).start)
     }
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.editor.writing().is_some()
+        !self.expanded && !self.closing && self.input().is_some()
     }
 }
 

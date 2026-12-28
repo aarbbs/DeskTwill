@@ -6,7 +6,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.ps1 -Mcp
 ```
 
-脚本验证 MCP 握手、首次引导、主窗口内的设置与返回、快捷键速查表、拖选、方向键微调、六个标注快捷键、PNG 预览和滚动截图控制条，再逐层退出并检查正式版文件哈希。退出码为零表示这条链路通过。原版 GPUI 的回归测试仍用根目录的 `build.ps1 -Smoke`。
+脚本验证 MCP 握手、首次引导、首页工具与插件联动、主窗口内的设置与返回、插件市场与插件快捷键、快捷键速查表、拖选、方向键微调、六个标注快捷键、PNG 预览和滚动截图控制条，再逐层退出并检查正式版文件哈希。退出码为零表示这条链路通过。原版 GPUI 的回归测试仍用根目录的 `build.ps1 -Smoke`。
 
 ## 在 Codex 中调试
 

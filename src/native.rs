@@ -23,6 +23,109 @@ pub fn init() {
     }
 }
 
+// Use physical pixels in the primary work area, including taskbars docked
+// along the top or left. Leave the central fifth of the screen clear.
+fn test_corner(work: Rect, width: i32, height: i32) -> Result<Rect> {
+    let x = work.x + 8;
+    let y = work.y + 8;
+    let max_width = work.width() * 2 / 5 - 8;
+    let max_height = work.height() * 2 / 5 - 8;
+    ensure!(
+        max_width >= 320 && max_height >= 180,
+        "测试窗口无法避开屏幕中心"
+    );
+    let scale = 1f64
+        .min(f64::from(max_width) / f64::from(width))
+        .min(f64::from(max_height) / f64::from(height));
+    Ok(Rect::new(
+        x,
+        y,
+        x + (f64::from(width) * scale) as i32,
+        y + (f64::from(height) * scale) as i32,
+    ))
+}
+
+/// Both checks start hidden. Only show our own window after verifying the
+/// actual outer bounds, since Windows can adjust a requested size for DPI.
+pub fn show_test_window(h: HWND, width: i32, height: i32) -> Result<Rect> {
+    unsafe {
+        let mut pid = 0;
+        ensure!(
+            GetWindowThreadProcessId(h, &mut pid) != 0
+                && pid == std::process::id()
+                && IsWindowVisible(h) == 0,
+            "测试窗口必须由当前进程创建且尚未显示"
+        );
+        let mut bounds = RECT::default();
+        ensure!(
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut bounds).cast(), 0) != 0,
+            "无法确定工作区"
+        );
+        let area = test_corner(
+            Rect::new(bounds.left, bounds.top, bounds.right, bounds.bottom),
+            width,
+            height,
+        )?;
+        let style = (GetWindowLongW(h, GWL_EXSTYLE) as u32 & !WS_EX_APPWINDOW)
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW;
+        SetWindowLongW(h, GWL_EXSTYLE, style as i32);
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, 0);
+        dwm_option(h, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        ensure!(
+            SetWindowPos(
+                h,
+                HWND_TOP,
+                area.x,
+                area.y,
+                area.width(),
+                area.height(),
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED
+            ) != 0
+                && GetWindowRect(h, &mut bounds) != 0
+                && Rect::new(bounds.left, bounds.top, bounds.right, bounds.bottom) == area
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0,
+            "无法在左上角定位测试窗口"
+        );
+        ensure!(
+            SetWindowPos(
+                h,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            ) != 0
+                && IsWindowVisible(h) != 0
+                && GetForegroundWindow() != h,
+            "无法无焦点显示测试窗口"
+        );
+        Ok(area)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn corner_checks_leave_the_center_free_and_keep_the_card_at_native_size() {
+    for work in [
+        Rect::new(0, 0, 3840, 2100),
+        Rect::new(70, 42, 1366, 768),
+        Rect::new(0, 0, 1024, 600),
+    ] {
+        for (width, height) in [(880, 580), (320, 180)] {
+            let placed = test_corner(work, width, height).unwrap();
+            assert_eq!((placed.x, placed.y), (work.x + 8, work.y + 8));
+            assert!(placed.right <= work.x + work.width() * 2 / 5);
+            assert!(placed.bottom <= work.y + work.height() * 2 / 5);
+            if width == 320 {
+                assert_eq!((placed.width(), placed.height()), (320, 180));
+            }
+        }
+    }
+    assert!(test_corner(Rect::new(0, 0, 640, 480), 320, 180).is_err());
+}
+
 pub fn hwnd(window: &Window) -> HWND {
     match HasWindowHandle::window_handle(window)
         .expect("Windows HWND")

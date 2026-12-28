@@ -32,6 +32,17 @@ fn byte(s: &str, n: usize) -> usize {
 }
 
 impl Buffer {
+    // Clipboard previews retain the entire original text, including tabs.
+    // They are never passed to an editable input handler.
+    pub fn for_preview(body: String) -> Self {
+        Self {
+            state: State {
+                body,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
     pub fn value(&self) -> &str {
         &self.state.body
     }

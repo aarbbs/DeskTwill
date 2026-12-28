@@ -2,10 +2,10 @@ use super::*;
 
 pub(super) const DOCK_WIDTH: f32 = 410.;
 const MODES: [(Mode, &str, f32); 4] = [
-    (Mode::Shot, "截图", 79.),
-    (Mode::Scroll, "长图", 84.),
-    (Mode::Video, "录屏", 84.),
-    (Mode::Ocr, "提取文字", 104.),
+    (Mode::Shot, "截图", 70.),
+    (Mode::Scroll, "长图", 70.),
+    (Mode::Video, "录屏", 70.),
+    (Mode::Ocr, "提取文字", 98.),
 ];
 
 impl Overlay {
@@ -88,7 +88,7 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap(px(3.))
-            .w(px(36. * k))
+            .w(px(28. * k))
             .h_full()
             .items_center()
             .justify_center()
@@ -181,7 +181,7 @@ impl Overlay {
                     .child(text),
             );
         }
-        panel
+        panel.child(self.close_button(32. * k, cx))
     }
 
     pub(super) fn mode_actions(

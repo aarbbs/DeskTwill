@@ -53,6 +53,11 @@ impl Card {
                 ),
                 0
             );
+            self.restrict(restricted);
+        }
+    }
+    fn restrict(&self, restricted: bool) {
+        unsafe {
             assert_ne!(
                 SetWindowDisplayAffinity(
                     self.0,
@@ -120,10 +125,13 @@ impl Card {
         }
     }
     fn scene(&self) -> Result<Scene> {
+        self.scene_in(AREA)
+    }
+    fn scene_in(&self, area: Rect) -> Result<Scene> {
         Ok(Scene::new(
-            AREA,
-            vec![AREA],
-            surface(self.0, AREA)?.into_iter().collect(),
+            area,
+            vec![area],
+            surface(self.0, area)?.into_iter().collect(),
         ))
     }
 }
@@ -263,23 +271,22 @@ fn foreground_composition_and_cutouts_preserve_only_visible_masks() {
 fn allowed_window_surface() {
     crate::native::init();
     let w = Card::new();
-    w.place(AREA.x, false);
+    let area = crate::native::show_test_window(w.0, 320, 180).unwrap();
+    println!("Owned card at {area:?} without activation");
+    assert!(crate::native::aligned(w.0, area));
+    let scene = || w.scene_in(area);
+    w.restrict(false);
     let pattern = card(34);
     w.paint(&pattern);
-    let part = Rect::new(AREA.x + 3, AREA.y + 84, AREA.right - 2, AREA.bottom - 15);
-    let actual = recover_with(
-        &w.scene().unwrap(),
-        part,
-        || w.scene(),
-        |target| {
-            let (handle, pid, bounds) = target.expect("expected single-window source");
-            assert_eq!(pid, std::process::id());
-            assert_eq!(handle, w.0 as usize);
-            composition::window(handle, bounds, part)
-        },
-    )
+    let part = Rect::new(area.x + 3, area.y + 84, area.right - 2, area.bottom - 15);
+    let actual = recover_with(&scene().unwrap(), part, scene, |target| {
+        let (handle, pid, bounds) = target.expect("expected single-window source");
+        assert_eq!(pid, std::process::id());
+        assert_eq!(handle, w.0 as usize);
+        composition::window(handle, bounds, part)
+    })
     .unwrap();
-    let expected = pattern.crop(&w.scene().unwrap(), part).unwrap();
+    let expected = pattern.crop(&scene().unwrap(), part).unwrap();
     assert!(actual.fits(part));
     let off = actual
         .bytes
@@ -288,9 +295,9 @@ fn allowed_window_surface() {
         .filter(|(a, b)| a.abs_diff(*b) > 2)
         .count();
     assert_eq!(off, 0, "unexpected surface pixels");
-    w.place(AREA.x, true);
-    assert!(recover_with(&w.scene().unwrap(), part, || w.scene(), |_| panic!()).is_err());
-    assert!(composition::window(w.0 as usize, AREA, part).is_err());
+    w.restrict(true);
+    assert!(recover_with(&scene().unwrap(), part, scene, |_| panic!()).is_err());
+    assert!(composition::window(w.0 as usize, area, part).is_err());
     println!("WGC owned window: 315 x 81 cropped pixels matched, protected request declined");
 }
 

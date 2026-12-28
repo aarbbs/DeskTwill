@@ -78,12 +78,19 @@ fn decode_png(data: &[u8]) -> Option<Clip> {
     }))
 }
 
+#[cfg(test)]
+pub(crate) static COPIED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub fn copy(owner: windows_sys::Win32::Foundation::HWND, clip: Clip) -> Result<()> {
     match clip {
         Clip::Text(text) => {
             ensure!(!text.is_empty(), "没有可复制的文字");
             #[cfg(not(test))]
             crate::output::copy_text(owner, &text)?;
+            #[cfg(test)]
+            {
+                *COPIED_TEXT.lock().unwrap() = Some(text);
+            }
         }
         Clip::Image(image) => {
             ensure!(!image.bytes.is_empty(), "没有可复制的图片");

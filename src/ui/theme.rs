@@ -151,8 +151,15 @@ impl ButtonStyle for Stateful<Div> {
         match style.feedback {
             Some((hover, pressed)) => button
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(hover)))
-                .active(|s| s.bg(rgb(pressed))),
+                .hover(|s| {
+                    let s = s.bg(rgb(hover));
+                    if style.fill.is_some() {
+                        s.shadow_sm()
+                    } else {
+                        s
+                    }
+                })
+                .active(|s| s.bg(rgb(pressed)).shadow(Vec::new())),
             None => button.cursor_default(),
         }
     }
@@ -166,6 +173,7 @@ pub struct Palette {
     pub text: u32,
     pub muted: u32,
     pub accent: u32,
+    pub caret: u32,
     pub success: u32,
     pub success_bg: u32,
     pub warning: u32,
@@ -185,7 +193,7 @@ pub fn bgra(color: u32) -> [u8; 4] {
     (0xff000000 | color).to_le_bytes()
 }
 
-const LIGHT: Palette = Palette {
+pub(super) const LIGHT: Palette = Palette {
     base: 0xf6f7fb,
     panel: 0xffffff,
     stage: 0xe9ecf3,
@@ -193,6 +201,7 @@ const LIGHT: Palette = Palette {
     text: 0x161b30,
     muted: 0x58647a,
     accent: 0x4946ce,
+    caret: 0x2563dc,
     success: 0x04745f,
     success_bg: 0xe1f6ef,
     warning: 0x8a480e,
@@ -208,7 +217,7 @@ const LIGHT: Palette = Palette {
     disabled: Button::disabled(0x81899d, 0xf1f3f8),
 };
 
-const DARK: Palette = Palette {
+pub(super) const DARK: Palette = Palette {
     base: 0x13151e,
     panel: 0x202432,
     stage: 0x0d0f18,
@@ -216,6 +225,7 @@ const DARK: Palette = Palette {
     text: 0xf2f3fb,
     muted: 0xb4bcd1,
     accent: 0xadafff,
+    caret: 0x8cbbff,
     success: 0x79e1b7,
     success_bg: 0x193c36,
     warning: 0xffc181,
@@ -319,7 +329,7 @@ mod tests {
                 assert_ne!(hover, pressed);
             }
             assert!(p.disabled.feedback.is_none());
-            for fg in [p.text, p.muted, p.accent, p.warning, p.error] {
+            for fg in [p.text, p.muted, p.accent, p.caret, p.warning, p.error] {
                 readable(fg, p.panel);
                 readable(fg, p.base);
             }

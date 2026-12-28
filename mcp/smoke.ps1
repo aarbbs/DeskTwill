@@ -72,11 +72,37 @@ try {
     }
     "Launcher PID $($launcher.pid), $($nodes.Count) nodes, capture control enabled"
     Invoke-DeskTwillTool 'click_element' @{ id = 'settings' } | Out-Null
-    Invoke-DeskTwillTool 'wait_for_element' @{ query = '返回工具'; timeout_ms = 5000 } | Out-Null
+    Invoke-DeskTwillTool 'wait_for_element' @{ query = '常规'; timeout_ms = 5000 } | Out-Null
     $settings = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($settings.capture -or -not $settings.'常规') { throw 'Settings did not replace the tools page' }
+    if ($settings.capture -or $settings.'返回工具' -or $settings.'返回截图' -or -not $settings.'常规') { throw 'Unexpected settings navigation' }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
-    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.capture) { throw 'Escape did not return to tools' }
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.capture) { throw 'Escape did not return to capture' }
+    $homeNodes = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $homeNodes.'首页' -or -not $homeNodes.'home-notes' -or -not $homeNodes.'home-clipboard' -or $homeNodes.'home-text-count') { throw 'Unexpected tools on home' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
+    $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes' -or $market.'字数统计') { throw 'Unexpected plugin catalog' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-n' } | Out-Null
+    $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($market.'便签' -or $market.'open-notes' -or -not $market.'toggle-notes') { throw 'Disabled notes plugin is still reachable' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-h' } | Out-Null
+    $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($market.'剪贴板' -or $market.'open-clipboard' -or -not $market.'toggle-clipboard') { throw 'Disabled history plugin is still reachable' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'settings' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '内容与隐私' } | Out-Null
+    $privacy = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($privacy.'记录剪贴板历史' -or -not $privacy.'清空历史') { throw 'History controls did not respect disabled plugin' }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'alt-left' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-text-count' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-text-count' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'clear-counter') { throw 'Counter did not open' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
+    "Plugin catalog, disabled shortcut and capture navigation verified"
     Invoke-DeskTwillTool 'click_element' @{ id = 'shortcuts' } | Out-Null
     $guide = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $guide.shortcuts.state.expanded -or $guide.capture) { throw 'Shortcut guide did not open' }
@@ -96,6 +122,17 @@ try {
     $size = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'
     if ($size.label -ne '240 × 95 px') { throw "Unexpected drag size: $($size.label)" }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'down' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift-down' } | Out-Null
+    $moved = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'
+    if ($moved.label -ne $size.label -or $moved.bounds.y -ne ($size.bounds.y + 11)) {
+        throw 'Arrow and Shift+Arrow did not move by 1 and 10 pixels'
+    }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift-up' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-right' } | Out-Null
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'.label -ne '241 × 95 px') {
+        throw 'Ctrl+Arrow did not resize by 1 pixel'
+    }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-left' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-shift-right' } | Out-Null
     $adjusted = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'
     if ($adjusted.label -ne '250 × 95 px' -or $adjusted.bounds.y -ne ($size.bounds.y + 1)) {

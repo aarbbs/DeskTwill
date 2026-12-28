@@ -5,8 +5,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-// Windows Task View placement is not inherited by new windows. Bind the test
-// worker to a fresh Win32 desktop before it starts. Never switch the input desktop.
+// The full suite always uses a dedicated desktop. Only the two explicit
+// foreground checks may use the active desktop. Never switch desktops.
 public static class DeskTwillTestDesktop
 {
     const string Prefix = "DeskTwill-Test-";
@@ -34,6 +34,7 @@ public static class DeskTwillTestDesktop
     [DllImport("user32")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32", SetLastError = true)] static extern IntPtr GetThreadDesktop(uint tid);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool GetUserObjectInformation(IntPtr obj, uint index, StringBuilder data, int bytes, out int needed);
     [DllImport("kernel32")] static extern uint GetCurrentThreadId();
@@ -68,10 +69,36 @@ public static class DeskTwillTestDesktop
     public static void VerifyWindow(string expected, IntPtr window, uint pid)
     {
         Verify(expected);
+        VerifyOwner(expected, window, pid);
+    }
+
+    static void VerifyOwner(string expected, IntPtr window, uint pid)
+    {
         uint owner;
         uint tid = GetWindowThreadProcessId(window, out owner);
         if (tid == 0 || owner != pid || DesktopName(GetThreadDesktop(tid)) != expected)
             throw new InvalidOperationException("Unexpected window owner or desktop.");
+    }
+
+    // Keep this separate from Verify: an input desktop must never pass the
+    // isolated worker check, including when a caller supplies -TestDesktop.
+    public static void VerifyForeground()
+    {
+        var input = OpenInputDesktop(0, false, ReadObjects);
+        if (input == IntPtr.Zero) throw new Win32Exception();
+        try {
+            if (DesktopName(GetThreadDesktop(GetCurrentThreadId())) != "Default" ||
+                DesktopName(input) != "Default")
+                throw new InvalidOperationException("Foreground checks require the active Default desktop.");
+        } finally { CloseDesktop(input); }
+    }
+
+    public static void VerifyForegroundWindow(IntPtr window, uint pid)
+    {
+        VerifyForeground();
+        VerifyOwner("Default", window, pid);
+        if (GetForegroundWindow() == window)
+            throw new InvalidOperationException("Test launcher unexpectedly acquired focus.");
     }
 
     [ComImport, Guid("3628e81b-3cac-4c60-b7f4-23ce0e0c3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -120,6 +147,12 @@ public static class DeskTwillTestDesktop
     {
         Verify(desktop);
         return Start(desktop, exe, "", Path.GetDirectoryName(exe), false);
+    }
+
+    public static Process StartForegroundLauncher(string exe)
+    {
+        VerifyForeground();
+        return Start("Default", exe, "--test-launch", Path.GetDirectoryName(exe), false);
     }
 
     public static Process StartMcpServer(string desktop, string exe, string endpoints,

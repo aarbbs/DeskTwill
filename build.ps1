@@ -1,20 +1,24 @@
 [CmdletBinding()]
-param([switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop)
+param([switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
-if ($Check -or $Smoke -or $Previews) {
+$surfaceTest = 'capture::content::allowed_window_surface'
+$suite = $Check -or $Smoke -or $Previews
+if ($suite -or $Foreground) {
     if (-not ('DeskTwillTestDesktop' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'scripts\TestDesktop.cs')
     }
-    if (-not $TestDesktop) {
+    if ($TestDesktop) {
+        [DeskTwillTestDesktop]::Verify($TestDesktop)
+        Write-Output "Running tests on $TestDesktop (non-input desktop)"
+    } elseif ($suite) {
         # Each higher level includes the preceding checks.
         $mode = if ($Previews) { '-Previews' } elseif ($Smoke) { '-Smoke' } else { '-Check' }
+        if ($Foreground) { $mode += ' -Foreground' }
         [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
-        return
+        if (-not $Foreground) { return }
     }
-    [DeskTwillTestDesktop]::Verify($TestDesktop)
-    Write-Output "Running tests on $TestDesktop (non-input desktop)"
 }
 
 $previous = @{}
@@ -75,7 +79,21 @@ try {
         Invoke-DeskTwillBuildTool rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','rustfmt,clippy','--no-self-update')
     }
     Invoke-DeskTwillBuildTool rustc @('-Vv')
-    if ($Check -or $Smoke -or $Previews) {
+    if ($Foreground -and -not $TestDesktop) {
+        # Only the original caller can run this exact test. No GUI automation,
+        # monitor capture or global hotkey tests are dispatched to this desktop.
+        [DeskTwillTestDesktop]::VerifyForeground()
+        $argsForCard = @('test','--release','--locked','--bin','desktwill')
+        if ($Previews) { $argsForCard += @('--features','visual-tests') }
+        $argsForCard += @($surfaceTest,'--','--ignored','--exact','--nocapture','--test-threads=1')
+        Write-Output "Foreground: $surfaceTest (owned 320 x 180 card, top left)"
+        Invoke-DeskTwillBuildTool cargo $argsForCard | Tee-Object -Variable result
+        if (-not ($result -match '^test result: ok\. 1 passed;')) {
+            throw "Expected exactly one passing foreground test: $surfaceTest"
+        }
+        return
+    }
+    if ($suite) {
         Invoke-DeskTwillBuildTool cargo @('fmt','--all','--','--check')
         Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--','-D','warnings')
         Invoke-DeskTwillBuildTool cargo @('test','--release','--locked')
@@ -88,8 +106,10 @@ try {
             Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--features','visual-tests','--','-D','warnings')
         }
         $testArgs = @('--','--ignored','--nocapture','--test-threads=1')
-        if (-not (Test-DeskTwillWindowSurface)) {
-            $surfaceTest = 'capture::content::allowed_window_surface'
+        if ($Foreground) {
+            Write-Output "Deferring $surfaceTest to the foreground worker"
+            $testArgs += @('--skip', $surfaceTest)
+        } elseif (-not (Test-DeskTwillWindowSurface)) {
             Write-Warning "SKIPPED $surfaceTest - No accessible Windows.Graphics.Capture surface for the isolated desktop probe."
             $testArgs += @('--skip', $surfaceTest)
         }

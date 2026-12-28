@@ -28,12 +28,11 @@ enum Op {
     Theme(Preference),
     Login,
     Close(Closing),
-    Back,
     Double,
     Pointer,
     Language(u8),
     Record(bool),
-    Limit(i64),
+    Limit { keep: i64, remove: i64 },
     Clear,
     Check,
     Auto,
@@ -188,9 +187,15 @@ impl Launcher {
             Op::Double => p.capture.double = !p.capture.double,
             Op::Pointer => p.capture.pointer = !p.capture.pointer,
             Op::Language(i) => p.capture.language = i,
-            Op::Record(on) => self.library.set_recording(on, cx)?,
+            Op::Record(on) if plugins::CLIPS.enabled(&p) => self.library.set_recording(on, cx)?,
             Op::Clear => self.library.clear_history(cx)?,
-            Op::Limit(n) => self.library.set_limit(n, cx)?,
+            Op::Limit { keep, remove } => {
+                if let LimitChange::NeedsConfirmation(remove) =
+                    self.library.set_limit(keep, remove, cx)?
+                {
+                    self.settings.confirm = Some(Op::Limit { keep, remove });
+                }
+            }
             Op::Reset => p.keys = DEFAULTS.map(String::from),
             Op::Auto => p.auto_update = !p.auto_update,
             Op::Check => self.check_update(false, cx),
@@ -220,11 +225,9 @@ impl Launcher {
                 self.settings.confirm = None;
                 self.settings.page = page;
             }
-            Op::Back => self.leave_settings(w, cx),
             Op::Cancel => self.settings.confirm = None,
             Op::Listen(i) => self.settings.listening = Some(i),
             Op::Record(true) if !self.library.recording => self.settings.confirm = Some(action),
-            Op::Limit(n) if n < self.library.limit() => self.settings.confirm = Some(action),
             Op::Clear | Op::Reset | Op::Install => self.settings.confirm = Some(action),
             _ => {
                 let op = if matches!(action, Op::Confirm) {
@@ -260,6 +263,9 @@ impl Launcher {
                 .save(match self.settings.page {
                     Page::General => ".local/previews/settings.png",
                     Page::Keys => ".local/previews/settings-keys.png",
+                    Page::Privacy if matches!(self.settings.confirm, Some(Op::Limit { .. })) => {
+                        ".local/previews/limit-confirm.png"
+                    }
                     Page::Privacy => ".local/previews/settings-privacy.png",
                     Page::Capture => ".local/previews/settings-capture.png",
                     Page::About => ".local/previews/settings-update.png",
@@ -326,7 +332,7 @@ fn action(title: &'static str, op: Op, style: Button, cx: &Context<Launcher>) ->
         .h(px(32.))
         .px(px(11.))
         .gap(px(7.))
-        .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
+        .focus_visible(|s| s.border_2().border_color(rgb(p.text)))
         .on_click(cx.listener(move |this, _, w, cx| this.settings_action(op, w, cx)))
 }
 fn group(label: &'static str, p: &Palette, rows: Vec<Div>) -> Div {
@@ -387,30 +393,28 @@ impl Settings {
         let prefs = &app.prefs;
         let capture = prefs.capture;
         let btn = |t, op, style| action(t, op, style, cx).child(t);
-        let sw = |t, d: &str, on, op| {
+        let sw = |t, d: &str, on: bool, op| {
             row(
                 t,
                 d,
                 action(t, op, p.quiet, cx)
-                    .aria_selected(on)
-                    .px(px(3.))
+                    .group("switch")
+                    .aria_toggled(on.into())
+                    .w(px(60.))
+                    .h(px(38.))
+                    .px_0()
+                    .rounded_full()
                     .child(prompts::toggle(on, p)),
                 p,
             )
         };
         let seg = |opts: Vec<(&'static str, Op, bool)>| {
-            div()
-                .flex()
-                .p(px(3.))
-                .gap(px(2.))
-                .rounded(px(10.))
-                .bg(rgb(p.stage))
-                .children(opts.into_iter().map(|(title, cmd, on)| {
-                    btn(title, cmd, if on { p.selected } else { p.quiet })
-                        .h(px(28.))
-                        .aria_selected(on)
-                        .text_size(px(13.))
-                }))
+            prompts::segment_track(p).children(opts.into_iter().map(|(title, cmd, on)| {
+                prompts::segment(on, p, |style| btn(title, cmd, style))
+                    .w_auto()
+                    .min_w(px(62.))
+                    .px(px(13.))
+            }))
         };
         let note = |msg: &'static str| div().text_size(px(13.)).text_color(rgb(p.muted)).child(msg);
         let body = div()
@@ -421,6 +425,7 @@ impl Settings {
             .px(px(22.))
             .py(px(16.));
         if let Some(confirm) = self.confirm {
+            let impact;
             let (title, desc, ok, danger) = match confirm {
                 Op::Clear => (
                     "清空全部剪贴板历史？",
@@ -428,12 +433,12 @@ impl Settings {
                     "确认清空",
                     true,
                 ),
-                Op::Limit(_) => (
-                    "减少历史保留条数？",
-                    "最早的超额记录会立即删除。便签不受影响。",
-                    "确认调整",
-                    true,
-                ),
+                Op::Limit { keep, remove } => {
+                    impact = format!(
+                        "改为保留 {keep} 条后，将立即删除最早的 {remove} 条记录。此操作无法撤销，便签不受影响。"
+                    );
+                    ("减少历史保留条数？", impact.as_str(), "确认调整", true)
+                }
                 Op::Install => (
                     "安装新版本？",
                     "从项目发布页下载并校验程序。下次启动时使用新版本，个人数据保留。",
@@ -453,7 +458,7 @@ impl Settings {
                     false,
                 ),
             };
-            return body.justify_center().child(
+            return body.h_full().justify_center().child(
                 div()
                     .flex()
                     .flex_col()
@@ -467,7 +472,12 @@ impl Settings {
                             .text_size(px(18.))
                             .child(title),
                     )
-                    .child(note(desc))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child(desc.to_owned()),
+                    )
                     .child(
                         div()
                             .flex()
@@ -545,40 +555,44 @@ impl Settings {
                         ),
                     ],
                 ))
-                .child(note(
-                    "单击托盘图标恢复主窗口，右键可打开便签、剪贴板历史或退出程序。",
-                ))
+                .child(note("单击托盘图标恢复主窗口，右键打开快捷菜单。"))
             }
             Page::Keys => {
-                let keyrow = |i: usize| {
+                let keyrow = |i: usize, enabled: bool| {
                     let label = LABELS[i];
                     let listening = self.listening == Some(i);
+                    let key = action(
+                        label,
+                        Op::Listen(i),
+                        if listening { p.selected } else { p.secondary },
+                        cx,
+                    )
+                    .child(if listening {
+                        "按下新组合键…".into()
+                    } else {
+                        prefs.keys[i].clone()
+                    });
                     row(
                         label,
                         "",
-                        action(
-                            label,
-                            Op::Listen(i),
-                            if listening { p.selected } else { p.secondary },
-                            cx,
-                        )
-                        .child(if listening {
-                            "按下新组合键…".into()
-                        } else {
-                            prefs.keys[i].clone()
-                        }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .when(!enabled, |s| s.child(note("插件已停用")))
+                            .child(key),
                         p,
                     )
                 };
-                body.child(group("全局快捷键", p, vec![keyrow(0)]))
-                    .child(group(
-                        "应用内快捷键",
-                        p,
-                        (1..4)
-                            .chain(plugins::DEFAULTS.map(|p| p.shortcut))
-                            .map(keyrow)
-                            .collect(),
-                    ))
+                let local = (1..4)
+                    .map(|i| keyrow(i, true))
+                    .chain(plugins::CATALOG.into_iter().filter_map(|plugin| {
+                        let (i, _) = plugin.shortcut?;
+                        Some(keyrow(i, plugin.enabled(prefs)))
+                    }))
+                    .collect();
+                body.child(group("全局快捷键", p, vec![keyrow(0, true)]))
+                    .child(group("应用内快捷键", p, local))
                     .child(
                         div()
                             .flex()
@@ -641,22 +655,36 @@ impl Settings {
                     "剪贴板历史",
                     p,
                     vec![
-                        sw(
-                            "记录剪贴板历史",
-                            "暂停后仍可查看已有记录。",
-                            app.library.recording,
-                            Op::Record(!app.library.recording),
-                        ),
+                        if plugins::CLIPS.enabled(prefs) {
+                            sw(
+                                "记录剪贴板历史",
+                                "暂停后仍可查看已有记录。",
+                                app.library.recording,
+                                Op::Record(!app.library.recording),
+                            )
+                        } else {
+                            row(
+                                "记录剪贴板历史",
+                                "请先在插件市场启用剪贴板。",
+                                note("已停用"),
+                                p,
+                            )
+                        },
                         row(
                             "最多保留",
                             "同时受 128 MiB 上限约束。",
                             prompts::segment_track(p).children(prompts::LIMITS.map(
                                 |(count, label)| {
-                                    prompts::segment(
-                                        btn(label, Op::Limit(count), p.quiet),
-                                        n == count,
-                                        p,
-                                    )
+                                    prompts::segment(n == count, p, |style| {
+                                        btn(
+                                            label,
+                                            Op::Limit {
+                                                keep: count,
+                                                remove: 0,
+                                            },
+                                            style,
+                                        )
+                                    })
                                 },
                             )),
                             p,
@@ -675,7 +703,11 @@ impl Settings {
                     vec![row(
                         "自动保存",
                         "停止输入约 0.65 秒后保存，也可以按 Ctrl + S。",
-                        note("已开启"),
+                        note(if plugins::NOTES.enabled(prefs) {
+                            "已开启"
+                        } else {
+                            "已停用"
+                        }),
                         p,
                     )],
                 ))
@@ -724,23 +756,8 @@ impl Settings {
     }
 }
 impl Settings {
-    pub(super) fn title(&self) -> &'static str {
-        PAGES.iter().find(|entry| entry.0 == self.page).unwrap().1
-    }
-
     pub(super) fn panel(&self, app: &Launcher, cx: &Context<Launcher>) -> Div {
         let p = palette(cx);
-        let back = if !app.library.open {
-            if app.guide {
-                "返回快捷键"
-            } else {
-                "返回工具"
-            }
-        } else if app.library.filter == Filter::Notes {
-            "返回便签"
-        } else {
-            "返回剪贴板"
-        };
         let mut nav = div()
             .w(px(154.))
             .flex_none()
@@ -751,17 +768,7 @@ impl Settings {
             .flex_col()
             .gap(px(5.))
             .border_r_1()
-            .border_color(rgb(p.line))
-            .child(
-                action(back, Op::Back, p.quiet, cx)
-                    .h(px(36.))
-                    .justify_start()
-                    .gap(px(9.))
-                    .child(icon(Icon::Back, 17., p.muted))
-                    .child(back)
-                    .tooltip(|_, cx| cx.new(|_| Tip("返回上一页 · Esc")).into()),
-            )
-            .child(div().h(px(1.)).bg(rgb(p.line)).my(px(5.)).mx(px(5.)));
+            .border_color(rgb(p.line));
         for (page, name, glyph) in PAGES {
             let on = self.page == page;
             nav = nav.child(

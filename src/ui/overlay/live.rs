@@ -278,6 +278,23 @@ impl Render for Panel {
                         action("停止", None)
                     } else {
                         action("复制", Some(Action::Copy))
+                    })
+                    .when(self.video, |s| {
+                        s.child(
+                            div()
+                                .id("close-recording")
+                                .aria_label("关闭录制并预览")
+                                .size(px(30.))
+                                .flex_none()
+                                .rounded(px(8.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .button(if running { p.dismiss } else { p.disabled })
+                                .tooltip(|_, cx| cx.new(|_| Tip("停止录制并预览")).into())
+                                .child(icon(Icon::Close, 17., p.dismiss.fg))
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_video(cx))),
+                        )
                     }),
             );
         if self.video {

@@ -1,17 +1,23 @@
 # By default verify the packaged launcher. MCP modes only use synthetic input
 # and their own instrumented test process on a fresh, verified desktop.
-param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio)
+param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio, [switch]$Foreground)
 
 $ErrorActionPreference = 'Stop'
 if (-not ('DeskTwillTestDesktop' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'TestDesktop.cs')
 }
-if (-not $TestDesktop) {
+if ($Foreground) {
+    if ($TestDesktop -or $Mcp -or $McpStdio) {
+        throw 'Foreground mode is for the launcher only. MCP requires its dedicated desktop.'
+    }
+    [DeskTwillTestDesktop]::VerifyForeground()
+} elseif (-not $TestDesktop) {
     $mode = if ($Mcp) { '-Mcp' } elseif ($McpStdio) { '-McpStdio' } else { '' }
     [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
     return
+} else {
+    [DeskTwillTestDesktop]::Verify($TestDesktop)
 }
-[DeskTwillTestDesktop]::Verify($TestDesktop)
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
 if ($Mcp) {
@@ -29,6 +35,22 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class DeskTwillLaunch {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Rect { public int left, top, right, bottom; }
+  [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect rect);
+  [DllImport("user32.dll")] private static extern bool SystemParametersInfoW(uint action, uint param, out Rect rect, uint flags);
+  [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+  public static string Corner(IntPtr h) {
+    Rect window, work;
+    if (!GetWindowRect(h, out window) || !SystemParametersInfoW(48, 0, out work, 0) ||
+        window.left < work.left || window.left > work.left + 10 ||
+        window.top < work.top || window.top > work.top + 10 ||
+        window.right > work.left + (work.right - work.left) * 2 / 5 + 1 ||
+        window.bottom > work.top + (work.bottom - work.top) * 2 / 5 + 1)
+      throw new InvalidOperationException("Test launcher is outside the top-left corner.");
+    return String.Format("({0},{1}) {2} x {3}", window.left, window.top,
+        window.right - window.left, window.bottom - window.top);
+  }
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -75,7 +97,11 @@ $profileDir = Join-Path $PWD ('.local\launch-' + [Guid]::NewGuid().ToString('N')
 $originalLocal = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $profileDir
-    $p=[DeskTwillTestDesktop]::StartLauncher($TestDesktop, $exe)
+    if ($Foreground) {
+        $p=[DeskTwillTestDesktop]::StartForegroundLauncher($exe)
+    } else {
+        $p=[DeskTwillTestDesktop]::StartLauncher($TestDesktop, $exe)
+    }
 } finally {
     $env:LOCALAPPDATA = $originalLocal
 }
@@ -83,30 +109,47 @@ $h=[IntPtr]::Zero
 try {
     for($i=0;$i -lt 70 -and -not $p.HasExited;$i++){
         $h=[DeskTwillLaunch]::Window($p.Id)
-        if($h -ne [IntPtr]::Zero){break}
+        if ($h -ne [IntPtr]::Zero -and (-not $Foreground -or [DeskTwillLaunch]::IsWindowVisible($h))) { break }
         Start-Sleep -Milliseconds 100
     }
     if($h -eq [IntPtr]::Zero){throw "no launcher"}
-    [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
-    [void][DeskTwillLaunch]::ShowWindowAsync($h,4)
+    if ($Foreground) {
+        [DeskTwillTestDesktop]::VerifyForegroundWindow($h, $p.Id)
+        "Test launcher at $([DeskTwillLaunch]::Corner($h)) without activation"
+    } else {
+        [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
+        [void][DeskTwillLaunch]::ShowWindowAsync($h,4)
+    }
     Start-Sleep -Milliseconds 600
     $p.Refresh()
-    [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
-    if(-not [DeskTwillLaunch]::IsWindowVisible($h) -or -not $p.Responding){throw "window unresponsive"}
-    "Launcher text $($p.MainWindowTitle), visible and responding on $TestDesktop (non-input desktop)"
-} finally {
-    if ($h -ne [IntPtr]::Zero) {
+    if(-not [DeskTwillLaunch]::IsWindowVisible($h) -or [DeskTwillLaunch]::IsHungAppWindow($h) -or -not $p.Responding){throw "window unresponsive"}
+    if ($Foreground) {
+        [DeskTwillTestDesktop]::VerifyForegroundWindow($h, $p.Id)
+        "DeskTwill visible and responding at $([DeskTwillLaunch]::Corner($h))"
+    } else {
         [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
-        [void][DeskTwillLaunch]::PostMessage($h,16,[IntPtr]::Zero,[IntPtr]::Zero)
-        Start-Sleep -Milliseconds 240
-        if (-not $p.HasExited) {
-            # Choose Exit in the first-close prompt, addressed only to our own HWND.
-            [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
-            [void][DeskTwillLaunch]::PostMessage($h,256,[IntPtr]88,[IntPtr]1)
-            [void][DeskTwillLaunch]::PostMessage($h,257,[IntPtr]88,[IntPtr]1)
-        }
+        "Launcher text $($p.MainWindowTitle), visible and responding on $TestDesktop (non-input desktop)"
     }
-    if (-not $p.WaitForExit(5000)){ $p.Kill(); throw 'launcher did not close' }
+} finally {
+    try {
+        if ($h -ne [IntPtr]::Zero -and -not $p.HasExited) {
+            if ($Foreground) {
+                [DeskTwillTestDesktop]::VerifyForegroundWindow($h, $p.Id)
+            } else {
+                [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
+            }
+            [void][DeskTwillLaunch]::PostMessage($h,16,[IntPtr]::Zero,[IntPtr]::Zero)
+            if (-not $Foreground -and -not $p.WaitForExit(240)) {
+                # Choose Exit only on the isolated desktop.
+                [DeskTwillTestDesktop]::VerifyWindow($TestDesktop, $h, $p.Id)
+                [void][DeskTwillLaunch]::PostMessage($h,256,[IntPtr]88,[IntPtr]1)
+                [void][DeskTwillLaunch]::PostMessage($h,257,[IntPtr]88,[IntPtr]1)
+            }
+        }
+        if (-not $p.WaitForExit(5000)){ throw 'launcher did not close' }
+    } finally {
+        if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+    }
 }
 if ($p.ExitCode -ne 0 -or $clip -ne [DeskTwillLaunch]::GetClipboardSequenceNumber()){throw "exit or clipboard"}
 "WM_CLOSE exit $($p.ExitCode), clipboard sequence unchanged"

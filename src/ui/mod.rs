@@ -1,8 +1,10 @@
+mod caret;
 mod desktop;
 mod icons;
 mod launcher;
 mod options;
 mod overlay;
+mod text_field;
 mod theme;
 mod updates;
 
@@ -115,8 +117,8 @@ fn title(text: &'static str) -> Option<TitlebarOptions> {
     })
 }
 
-const MAIN_WIDTH: u32 = 800;
-const MAIN_HEIGHT: u32 = 520;
+const MAIN_WIDTH: u32 = 880;
+const MAIN_HEIGHT: u32 = 580;
 
 fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     native::init();
@@ -126,11 +128,16 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         theme::Theme::init(cx, data_dir.as_ref().map(|dir| dir.join("theme.txt")));
-        let prefs = data_dir
+        let foreground_check = desktop::foreground_check();
+        let mut prefs = data_dir
             .as_deref()
             .and_then(|dir| crate::store::Store::open(dir).ok())
             .and_then(|db| options::Options::load(&db).ok())
             .unwrap_or_default();
+        if foreground_check {
+            // The script closes this non-interactive window with WM_CLOSE only.
+            prefs.closing = options::Closing::Exit;
+        }
         cx.set_global(prefs.capture);
         // Login is always silent. Any outstanding consent stays pending until
         // the first explicit activation, including a shortcut from the tray.
@@ -146,8 +153,8 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
                     size(px(MAIN_WIDTH as f32), px(MAIN_HEIGHT as f32)),
                     cx,
                 ))),
-                show: !hidden,
-                focus: !hidden,
+                show: !hidden && !foreground_check,
+                focus: !hidden && !foreground_check,
                 is_resizable: false,
                 ..Default::default()
             },
@@ -159,12 +166,27 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
             let main = match open.await {
                 Ok(handle) => handle,
                 Err(e) => {
-                    native::error(&format!("无法打开主窗口：{e}"));
+                    if !foreground_check {
+                        native::error(&format!("无法打开主窗口：{e}"));
+                    }
                     cx.update(|cx| cx.quit());
                     return;
                 }
             };
-            let _ = main.update(cx, |view, w, cx| view.ready(hidden, w, cx));
+            let _ = main.update(cx, |view, w, cx| {
+                if foreground_check
+                    && native::show_test_window(
+                        native::hwnd(w),
+                        MAIN_WIDTH as i32,
+                        MAIN_HEIGHT as i32,
+                    )
+                    .is_err()
+                {
+                    cx.quit();
+                    return;
+                }
+                view.ready(hidden, w, cx)
+            });
             while events.recv().await.is_ok() {
                 if main.update(cx, |view, w, cx| view.start(w, cx)).is_err() {
                     break;

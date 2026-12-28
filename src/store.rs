@@ -1,6 +1,6 @@
 //! One local database per Windows user. Content and previews are DPAPI blobs.
 use crate::frame::Bitmap;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -10,7 +10,6 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
-pub const PAGE_SIZE: usize = 5;
 pub const MAX_PIXELS: u64 = 16_000_000;
 pub const MAX_TEXT: usize = 1024 * 1024;
 pub const HISTORY_LIMIT: i64 = 100;
@@ -64,6 +63,12 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LimitChange {
+    NeedsConfirmation(i64),
+    Applied(i64),
+}
+
 pub enum Clip {
     Text(String),
     Image(Bitmap),
@@ -78,11 +83,15 @@ pub enum Filter {
     Notes,
 }
 
-pub struct Entry {
+#[derive(Clone, Copy)]
+pub struct EntryKey {
     pub id: i64,
+    pub pinned: bool,
+}
+
+pub struct Entry {
     pub title: String,
     pub time: String,
-    pub pinned: bool,
     pub thumbnail: Option<Bitmap>,
 }
 
@@ -168,24 +177,43 @@ impl Store {
             .unwrap_or(HISTORY_LIMIT))
     }
 
-    pub fn exceeds_limit(&self, limit: i64) -> Result<bool> {
-        Ok(self
-            .0
-            .query_row("SELECT count(*) > ?1 FROM clips", [limit], |row| row.get(0))?)
+    pub fn excess(&self, limit: i64) -> Result<i64> {
+        Self::count_excess(&self.0, limit)
     }
 
-    pub fn set_limit(&mut self, limit: i64) -> Result<()> {
+    fn count_excess(conn: &Connection, limit: i64) -> Result<i64> {
+        Ok(
+            conn.query_row("SELECT max(0, count(*) - ?1) FROM clips", [limit], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    // The clipboard listener writes through a separate connection. Count and
+    // trim under the same write lock, and never delete more than was shown.
+    pub fn set_limit(&mut self, limit: i64, approved: i64) -> Result<LimitChange> {
         ensure!(matches!(limit, 25 | 50 | 100));
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let remove = Self::count_excess(&tx, limit)?;
+        if remove > approved {
+            return Ok(LimitChange::NeedsConfirmation(remove));
+        }
         tx.execute(
             "INSERT OR REPLACE INTO app_options(name,value) VALUES('history_limit',?1)",
             [limit.to_string()],
         )?;
-        Self::trim(&tx, limit)?;
+        if remove > 0 {
+            // The byte budget is enforced on insert. A preference change
+            // should remove exactly the excess oldest records, if any.
+            tx.execute(
+                "DELETE FROM clips WHERE id IN (SELECT id FROM clips ORDER BY id LIMIT ?1)",
+                [remove],
+            )?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(LimitChange::Applied(remove))
     }
 
     pub fn recording(&self) -> Result<Option<i64>> {
@@ -299,93 +327,100 @@ impl Store {
         Ok(())
     }
 
-    pub fn page(&self, filter: Filter, page: usize) -> Result<(usize, Vec<Entry>)> {
-        self.search(filter, page, "")
-    }
-
-    pub fn search(&self, filter: Filter, page: usize, query: &str) -> Result<(usize, Vec<Entry>)> {
+    // Keep only ordered keys. Unfiltered notes can use the covering recent_notes
+    // index without reading, decrypting or retaining a single note body.
+    pub fn index(&self, filter: Filter, query: &str) -> Result<Vec<EntryKey>> {
         let needle = query.trim().to_lowercase();
         let searching = !needle.is_empty();
-        let source = match filter {
-            Filter::All => "clips",
-            Filter::Images => "clips WHERE width>0",
-            Filter::Text => "clips WHERE width=0",
-            Filter::Notes => "notes",
-        };
-        let tx = self.0.unchecked_transaction()?;
-        let count = tx.query_row(&format!("SELECT count(*) FROM {source}"), [], |r| {
-            r.get::<_, i64>(0)
-        })? as usize;
         let sql = if filter == Filter::Notes {
-            "SELECT id,body,0,0,pinned,strftime('%m-%d %H:%M',updated,'unixepoch','localtime')
-             FROM notes ORDER BY pinned DESC, updated DESC, id DESC"
-                .to_owned()
-        } else {
-            format!("SELECT id,preview,width,height,0,strftime('%m-%d %H:%M',created,'unixepoch','localtime')
-                     FROM {source} ORDER BY id DESC")
-        };
-        let offset = page.min(count.saturating_sub(1) / PAGE_SIZE) * PAGE_SIZE;
-        // No plaintext index. Only decrypt text, never full-size image payloads.
-        let sql = if searching {
-            sql.replace(
-                "id,preview,width",
-                "id,CASE WHEN width=0 THEN payload ELSE preview END,width",
+            let columns = if searching { ",body,0,0" } else { "" };
+            format!(
+                "SELECT id,pinned{columns} FROM notes ORDER BY pinned DESC, updated DESC, id DESC"
             )
         } else {
-            sql
+            let condition = match filter {
+                Filter::Images => "WHERE width>0",
+                Filter::Text => "WHERE width=0",
+                _ => "",
+            };
+            let columns = if searching {
+                ",CASE WHEN width=0 THEN payload END,width,height"
+            } else {
+                ""
+            };
+            format!("SELECT id,0{columns} FROM clips {condition} ORDER BY id DESC")
         };
-        let mut statement = tx.prepare(&(sql + " LIMIT ?1 OFFSET ?2"))?;
-        let mut rows = statement.query(params![
-            if searching { -1 } else { PAGE_SIZE as i64 },
-            if searching { 0 } else { offset as i64 }
-        ])?;
-        let mut entries = Vec::new();
+        let mut statement = self.0.prepare_cached(&sql)?;
+        let mut rows = statement.query([])?;
+        let mut keys = Vec::new();
         while let Some(row) = rows.next()? {
-            let width: u32 = row.get(2)?;
-            let height: u32 = row.get(3)?;
-            if searching && width > 0 && !format!("图片  {width} × {height}").contains(&needle) {
-                continue;
-            }
-            let preview = protect(row.get_ref(1)?.as_blob()?, false)?;
-            let (title, thumbnail) = if width == 0 {
-                let title = std::str::from_utf8(&preview)?
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if searching && !title.to_lowercase().contains(&needle) {
+            if searching {
+                // Never create a plaintext search index or decode image payloads.
+                let width: u32 = row.get(3)?;
+                let matched = if width == 0 {
+                    let text = protect(row.get_ref(2)?.as_blob()?, false)?;
+                    std::str::from_utf8(&text)?
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                        .contains(&needle)
+                } else {
+                    format!("图片  {width} × {}", row.get::<_, u32>(4)?).contains(&needle)
+                };
+                if !matched {
                     continue;
                 }
-                let mut title = title;
-                title.truncate(title.floor_char_boundary(title.len().min(256)));
-                (title, None)
-            } else {
-                ensure!(preview.len() == (THUMB * THUMB * 4) as usize);
-                (
-                    format!("图片  {width} × {height}"),
-                    Some(Bitmap {
-                        width: THUMB,
-                        height: THUMB,
-                        bytes: preview,
-                    }),
-                )
-            };
-            entries.push(Entry {
+            }
+            keys.push(EntryKey {
                 id: row.get(0)?,
-                title,
-                time: row.get(5)?,
-                pinned: row.get(4)?,
-                thumbnail,
+                pinned: row.get(1)?,
             });
         }
-        if searching {
-            let total = entries.len();
-            let offset = page.min(total.saturating_sub(1) / PAGE_SIZE) * PAGE_SIZE;
-            return Ok((
-                total,
-                entries.into_iter().skip(offset).take(PAGE_SIZE).collect(),
-            ));
-        }
-        Ok((count, entries))
+        Ok(keys)
+    }
+
+    pub fn preview(&self, filter: Filter, id: i64) -> Result<Entry> {
+        let sql = if filter == Filter::Notes {
+            "SELECT body,0,0,strftime('%m-%d %H:%M',updated,'unixepoch','localtime') FROM notes WHERE id=?1"
+        } else {
+            "SELECT preview,width,height,strftime('%m-%d %H:%M',created,'unixepoch','localtime') FROM clips WHERE id=?1"
+        };
+        let mut statement = self.0.prepare_cached(sql)?;
+        let mut rows = statement.query([id])?;
+        let row = rows.next()?.context("记录已删除")?;
+        let bytes = protect(row.get_ref(0)?.as_blob()?, false)?;
+        let width: u32 = row.get(1)?;
+        let height: u32 = row.get(2)?;
+        let (title, thumbnail) = if width == 0 {
+            let mut title = String::new();
+            for word in std::str::from_utf8(&bytes)?.split_whitespace() {
+                if !title.is_empty() {
+                    title.push(' ');
+                }
+                let n = word.floor_char_boundary(256 - title.len());
+                title.push_str(&word[..n]);
+                if n < word.len() || title.len() >= 256 {
+                    break;
+                }
+            }
+            (title, None)
+        } else {
+            ensure!(bytes.len() == (THUMB * THUMB * 4) as usize);
+            (
+                format!("图片  {width} × {height}"),
+                Some(Bitmap {
+                    width: THUMB,
+                    height: THUMB,
+                    bytes,
+                }),
+            )
+        };
+        Ok(Entry {
+            title,
+            time: row.get(3)?,
+            thumbnail,
+        })
     }
 
     pub fn reader(dir: &Path) -> Result<Self> {
@@ -490,8 +525,8 @@ mod tests {
         let current = Store::open(&dir)?;
         assert!(dir.join("desktwill.sqlite3").is_file());
         assert!(current.recording()?.is_none());
-        assert_eq!(current.page(Filter::Notes, 0)?.0, 0);
-        assert_eq!(previous.page(Filter::Notes, 0)?.0, 1);
+        assert_eq!(current.index(Filter::Notes, "")?.len(), 0);
+        assert_eq!(previous.index(Filter::Notes, "")?.len(), 1);
         Ok(())
     }
 
@@ -521,29 +556,33 @@ mod tests {
         drop(db);
         let mut db = Store::open(&dir)?;
         assert_eq!(db.recording()?, Some(generation));
-        assert_eq!(db.page(Filter::All, 0)?.0, 2);
-        let (count, images) = db.page(Filter::Images, 0)?;
-        assert_eq!(count, 1);
-        assert!(images[0].thumbnail.is_some());
+        assert_eq!(db.index(Filter::All, "")?.len(), 2);
+        let images = db.index(Filter::Images, "")?;
+        assert_eq!(images.len(), 1);
+        assert!(
+            db.preview(Filter::Images, images[0].id)?
+                .thumbnail
+                .is_some()
+        );
         let Clip::Image(copy) = db.clip(images[0].id)? else {
             panic!()
         };
         assert_eq!(image.bytes, copy.bytes);
-        let (_, texts) = db.page(Filter::Text, 0)?;
+        let texts = db.index(Filter::Text, "")?;
         let Clip::Text(copy) = db.clip(texts[0].id)? else {
             panic!()
         };
         assert_eq!(copy, "测试内容");
         db.delete(false, texts[0].id)?;
-        assert_eq!(db.page(Filter::All, 0)?.0, 1);
+        assert_eq!(db.index(Filter::All, "")?.len(), 1);
         db.clear()?;
         assert!(!db.record(generation, Clip::Text("清空前已开始处理".into()))?);
         let next = db.recording()?.unwrap();
         db.set_recording(false)?;
         assert!(!db.record(next, Clip::Text("已暂停".into()))?);
-        assert_eq!(db.page(Filter::All, 0)?.0, 0);
-        let (count, notes) = db.page(Filter::Notes, 0)?;
-        assert_eq!(count, 2);
+        assert_eq!(db.index(Filter::All, "")?.len(), 0);
+        let notes = db.index(Filter::Notes, "")?;
+        assert_eq!(notes.len(), 2);
         assert!(notes[0].pinned);
         assert_eq!(db.note(id)?, text);
         let stored: Vec<u8> =
@@ -565,22 +604,29 @@ mod tests {
         for i in 0..30 {
             worker.record(g, Clip::Text(format!("{}-{i}", "长".repeat(100))))?;
         }
-        assert!(first.exceeds_limit(25)?);
-        assert!(!first.exceeds_limit(50)?);
-        first.set_limit(25)?;
-        assert!(!first.exceeds_limit(25)?);
-        assert_eq!(worker.page(Filter::All, 0)?.0, 25);
-        assert!(first.set_limit(0).is_err());
+        assert_eq!(first.excess(25)?, 5);
+        assert_eq!(first.set_limit(50, 0)?, LimitChange::Applied(0));
+        assert_eq!(first.set_limit(25, 0)?, LimitChange::NeedsConfirmation(5));
+        assert_eq!(worker.limit()?, 50);
+        assert_eq!(worker.index(Filter::All, "")?.len(), 30);
+        worker.record(g, Clip::Text("arrived during confirmation".into()))?;
+        assert_eq!(first.set_limit(25, 5)?, LimitChange::NeedsConfirmation(6));
+        assert_eq!(worker.index(Filter::All, "")?.len(), 31);
+        assert_eq!(first.set_limit(25, 6)?, LimitChange::Applied(6));
+        assert_eq!(first.set_limit(100, 0)?, LimitChange::Applied(0));
+        assert_eq!(first.set_limit(25, 0)?, LimitChange::Applied(0));
+        assert_eq!(worker.index(Filter::All, "")?.len(), 25);
+        assert!(first.set_limit(0, 0).is_err());
         worker.record(g, Clip::Text("new".into()))?;
-        assert_eq!(first.page(Filter::All, 0)?.0, 25);
-        assert_eq!(first.search(Filter::All, 0, "长-29")?.0, 1);
-        assert_eq!(first.search(Filter::Notes, 0, "test")?.1[0].id, note);
+        assert_eq!(first.index(Filter::All, "")?.len(), 25);
+        assert_eq!(first.index(Filter::All, "长-29")?.len(), 1);
+        assert_eq!(first.index(Filter::Notes, "test")?[0].id, note);
         assert_eq!(first.note(note)?, "中文 Test");
         Ok(())
     }
 
     #[test]
-    fn newest_first_bounded_history_and_paging() -> Result<()> {
+    fn newest_first_bounded_history_and_full_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Store::open(dir.path())?;
         db.set_recording(true)?;
@@ -588,14 +634,34 @@ mod tests {
         for i in 0..=HISTORY_LIMIT {
             assert!(db.record(generation, Clip::Text(format!("第 {i} 条")))?);
         }
-        let (count, items) = db.page(Filter::Text, 0)?;
-        assert_eq!(count, HISTORY_LIMIT as usize);
-        assert_eq!(items.len(), PAGE_SIZE);
-        assert_eq!(items[0].title, "第 100 条");
+        let items = db.index(Filter::Text, "")?;
+        assert_eq!(items.len(), HISTORY_LIMIT as usize);
+        assert_eq!(db.index(Filter::All, "第")?.len(), items.len());
+        assert_eq!(db.preview(Filter::Text, items[0].id)?.title, "第 100 条");
         assert_eq!(
-            db.page(Filter::All, 100)?.1.last().unwrap().title,
+            db.preview(Filter::All, items.last().unwrap().id)?.title,
             "第 1 条"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn note_index_is_complete_and_preview_decryption_is_lazy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path())?;
+        let first = db.save_note(None, "置顶\n便签")?;
+        db.toggle_pin(first)?;
+        for n in 0..40 {
+            db.save_note(None, &format!("日期 {n}"))?;
+        }
+        assert_eq!(db.index(Filter::Notes, "日期")?.len(), 40);
+        // An unreadable off-screen body must not hide other entries.
+        db.0.execute("INSERT INTO notes(body) VALUES(x'00')", [])?;
+        let keys = db.index(Filter::Notes, "")?;
+        assert_eq!(keys.len(), 42);
+        assert_eq!(keys[0].id, first);
+        assert_eq!(db.preview(Filter::Notes, first)?.title, "置顶 便签");
+        assert!(db.preview(Filter::Notes, keys[1].id).is_err());
         Ok(())
     }
 

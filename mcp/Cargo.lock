@@ -1059,6 +1059,7 @@ dependencies = [
  "gpui",
  "gpui-mcp",
  "gpui_platform",
+ "icu_segmenter",
  "image",
  "raw-window-handle",
  "rusqlite",

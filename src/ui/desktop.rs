@@ -11,8 +11,13 @@ use windows_sys::Win32::{
 };
 use winreg::{RegKey, enums::*};
 
+pub fn foreground_check() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| !cfg!(test) && std::env::args_os().any(|arg| arg == "--test-launch"))
+}
+
 pub fn isolated() -> bool {
-    if cfg!(test) {
+    if cfg!(test) || foreground_check() {
         return true;
     }
     unsafe {
@@ -125,7 +130,7 @@ pub fn show(h: HWND) {
         SetForegroundWindow(h);
     }
 }
-fn menu(h: HWND) -> Option<Action> {
+fn menu(h: HWND, (notes, history): (bool, bool)) -> Option<Action> {
     unsafe {
         let m = CreatePopupMenu();
         if m.is_null() {
@@ -135,6 +140,9 @@ fn menu(h: HWND) -> Option<Action> {
             .iter()
             .enumerate()
         {
+            if (i == 1 && !notes) || (i == 2 && !history) {
+                continue;
+            }
             if i == 4 {
                 AppendMenuW(m, MF_SEPARATOR, 0, null());
             }
@@ -157,6 +165,7 @@ fn menu(h: HWND) -> Option<Action> {
     }
 }
 struct Hook {
+    plugins: std::cell::Cell<(bool, bool)>,
     tx: async_channel::Sender<Action>,
     taskbar: u32,
     installed: std::cell::Cell<bool>,
@@ -182,6 +191,7 @@ impl Tray {
     pub fn new(h: HWND) -> (Self, async_channel::Receiver<Action>) {
         let (tx, rx) = async_channel::unbounded();
         let hook = Box::new(Hook {
+            plugins: Default::default(),
             tx,
             taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             installed: false.into(),
@@ -194,6 +204,9 @@ impl Tray {
             }
         }
         (Self { h, hook, attached }, rx)
+    }
+    pub fn set_plugins(&self, notes: bool, history: bool) {
+        self.hook.plugins.set((notes, history));
     }
     pub fn restore(&self) {
         show(self.h)
@@ -245,7 +258,7 @@ unsafe extern "system" fn proc(
             } else {
                 match lp as u32 {
                     WM_LBUTTONUP => Some(Action::Show),
-                    WM_RBUTTONUP => menu(h),
+                    WM_RBUTTONUP => menu(h, hook.plugins.get()),
                     _ => None,
                 }
             };

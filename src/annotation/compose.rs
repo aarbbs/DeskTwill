@@ -51,7 +51,8 @@ impl Mark {
             return Ok(());
         }
         if let Shape::Text(p, b) = &self.shape {
-            return typography::draw(bitmap, area, *p, b.value(), s.font, s.color);
+            let layout = Layout::new(*p, b.value(), s.font)?;
+            return typography::draw(bitmap, area, b.value(), s.font, s.color, layout);
         }
         let mut canvas = PixmapMut::from_bytes(&mut bitmap.bytes, bitmap.width, bitmap.height)
             .context("无效画布")?;

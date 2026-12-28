@@ -1,5 +1,7 @@
+mod counter;
 mod editor;
 mod library;
+mod market;
 mod plugins;
 mod prompts;
 mod settings;
@@ -12,7 +14,11 @@ use super::{
     theme::{ButtonStyle, Palette, Preference, Theme, Tip, palette},
     title, ui_font, updates,
 };
-use crate::{hotkey::Hotkey, native, store::Filter};
+use crate::{
+    hotkey::Hotkey,
+    native,
+    store::{Filter, LimitChange},
+};
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Render, RenderImage, Task, Window,
     WindowControlArea, WindowKind, WindowOptions, div, img, linear_color_stop, linear_gradient,
@@ -22,6 +28,21 @@ use library::{Command, Library};
 use prompts::Prompt;
 use settings::Settings;
 use std::{sync::Arc, time::Duration};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Home,
+    Notes,
+    History,
+    Counter,
+    Market,
+}
+impl Section {
+    fn is_library(self) -> bool {
+        matches!(self, Self::Notes | Self::History)
+    }
+}
 
 pub(super) struct Launcher {
     prefs: Options,
@@ -43,6 +64,7 @@ pub(super) struct Launcher {
     retry: Option<Box<Retry>>,
     guide: bool,
     library: Library,
+    market: market::Market,
     artwork: Option<Arc<RenderImage>>,
     clear_message: Option<Task<()>>,
 }
@@ -67,6 +89,10 @@ impl Launcher {
             false
         });
         let (tray, commands) = desktop::Tray::new(native::hwnd(window));
+        tray.set_plugins(
+            plugins::NOTES.enabled(&prefs),
+            plugins::CLIPS.enabled(&prefs),
+        );
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(cmd) = commands.recv().await {
                 if view
@@ -89,10 +115,10 @@ impl Launcher {
                         }
                         match cmd {
                             desktop::Action::Notes => {
-                                app.library_command(Command::Enter(&plugins::NOTES), w, cx)
+                                app.library_command(Command::Go(Section::Notes), w, cx)
                             }
                             desktop::Action::History => {
-                                app.library_command(Command::Enter(&plugins::CLIPS), w, cx)
+                                app.library_command(Command::Go(Section::History), w, cx)
                             }
                             desktop::Action::Settings => app.open_settings(w, cx),
                             _ => {}
@@ -105,13 +131,14 @@ impl Launcher {
             }
         })
         .detach();
-        let library = Library::new(data_dir, cx);
+        let library = Library::new(data_dir, &prefs, cx);
         let login = desktop::login();
         let prompt =
             (!prefs.onboarded || plugins::pending(&prefs).is_some()).then(|| Prompt::Welcome {
                 login,
                 record: plugins::pending(&prefs).is_some_and(|p| (p.current)(&library)),
                 limit: library.limit(),
+                remove: 0,
             });
         Self {
             tray,
@@ -133,6 +160,7 @@ impl Launcher {
             retry: None,
             guide: false,
             library,
+            market: market::Market::default(),
             artwork: cx
                 .svg_renderer()
                 .render_single_frame(include_bytes!("../../assets/capture.svg"), 2.)
@@ -154,7 +182,8 @@ impl Launcher {
     }
 
     fn start_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy
+        if desktop::foreground_check()
+            || self.busy
             || self.prompt.is_some()
             || self.library.confirming()
             || !self.save_before_close(cx)
@@ -289,16 +318,13 @@ impl Launcher {
                             .line_height(px(28.))
                             .child("DeskTwill"),
                     )
-                    .when(self.settings.visible, |s| {
-                        s.child(icon(Icon::Next, 15., p.muted))
-                            .child(div().text_color(rgb(p.muted)).child("设置"))
-                            .child(icon(Icon::Next, 15., p.muted))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.settings.title()),
-                            )
-                    }),
+                    .child(
+                        div()
+                            .font_family("Segoe UI")
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
             )
             .child(control(Icon::Minimize, "最小化", false).on_click(|_, w, _| w.minimize_window()))
             .child(
@@ -365,8 +391,8 @@ impl Launcher {
                         .right_0()
                         .bottom_0()
                         .rounded(px(16.))
-                        .w(px(410.))
-                        .h(px(186.)),
+                        .w(px(368.))
+                        .h(px(167.)),
                 )
             })
             .child(
@@ -410,8 +436,9 @@ impl Launcher {
         let p = palette(cx);
         let mut row = div()
             .mx(px(22.))
-            .mt(px(16.))
-            .h(px(150.))
+            .mt(px(14.))
+            .h(px(if self.retry.is_some() { 150. } else { 114. }))
+            .flex_none()
             .flex()
             .gap(px(14.));
         if let Some(retry) = &self.retry {
@@ -486,8 +513,8 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(19.))
-                    .px(px(20.))
+                    .gap(px(9.))
+                    .px(px(18.))
                     .rounded(px(13.))
                     .button(p.quiet)
                     .bg(rgb(p.panel))
@@ -500,7 +527,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(icon(glyph, 30., color))
+                            .child(icon(glyph, 25., color))
                             .child(
                                 keycap(&key, p)
                                     .when(key.len() > 10, |k| k.text_size(px(11.)).px(px(3.))),
@@ -526,6 +553,157 @@ impl Launcher {
         row
     }
 
+    fn home_tools(&self, cx: &Context<Self>) -> Div {
+        let p = palette(cx);
+        let tools = plugins::active(&self.prefs).enumerate().map(|(i, plugin)| {
+            let (color, bg) = plugin.colors(p);
+            let (label, detail) = match plugin.section {
+                Section::Notes => ("新建便签", "自动保存"),
+                Section::History => (
+                    "剪贴板历史",
+                    if self.library.recording {
+                        "正在记录"
+                    } else {
+                        "记录已暂停"
+                    },
+                ),
+                Section::Counter => ("字数统计", "字符、行数与字节数"),
+                _ => (plugin.title, plugin.description),
+            };
+            let action = plugin
+                .shortcut
+                .map_or(Command::Go(plugin.section), |(_, cmd)| cmd);
+            div()
+                .id(gpui::SharedString::from(format!("home-{}", plugin.id)))
+                .aria_label(label)
+                .tab_index(5 + i as isize)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .rounded(px(13.))
+                .button(p.quiet)
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(p.line))
+                .focus_visible(|s| s.border_color(rgb(p.accent)).border_2())
+                .on_click(cx.listener(move |this, _, w, cx| this.library_command(action, w, cx)))
+                .child(
+                    div()
+                        .size(px(38.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(11.))
+                        .bg(rgb(bg))
+                        .child(icon(plugin.icon, 22., color)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_color(rgb(p.text))
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .child(detail),
+                        ),
+                )
+                .when_some(plugin.shortcut, |s, (slot, _)| {
+                    let key = self.prefs.keys[slot].replace(" + ", "+");
+                    s.aria_keyshortcuts(key.clone())
+                        .when(key.len() <= 9, |s| s.child(keycap(&key, p)))
+                })
+        });
+        let empty = plugins::active(&self.prefs).next().is_none();
+        let manage = div()
+            .id("home-market")
+            .aria_label("管理插件")
+            .tab_index(9)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .px(px(9.))
+            .h(px(30.))
+            .button(p.quiet)
+            .focus_visible(|s| s.border_color(rgb(p.accent)).border_2())
+            .text_size(px(13.))
+            .text_color(rgb(p.accent))
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.library_command(Command::Go(Section::Market), w, cx)
+            }))
+            .child(icon(Icon::Grid, 15., p.accent))
+            .child("管理插件");
+        div()
+            .mx(px(22.))
+            .mt(px(14.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("常用工具"),
+                    )
+                    .child(manage),
+            )
+            .child(
+                div()
+                    .flex()
+                    .h(px(80.))
+                    .gap(px(14.))
+                    .children(tools)
+                    .when(empty, |s| {
+                        s.child(
+                            div()
+                                .id("home-enable")
+                                .tab_index(5)
+                                .aria_label("打开插件市场")
+                                .button(p.quiet)
+                                .bg(rgb(p.panel))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .focus_visible(|s| s.border_color(rgb(p.accent)).border_2())
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(7.))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.library_command(Command::Go(Section::Market), w, cx)
+                                }))
+                                .child(icon(Icon::Plus, 18., p.accent))
+                                .child("前往插件市场启用工具"),
+                        )
+                    }),
+            )
+    }
+
     fn toggle_guide(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.guide = !self.guide;
         w.focus(&self.focus, cx);
@@ -536,7 +714,7 @@ impl Launcher {
         let p = palette(cx);
         let (notice, color, glyph) = if self.guide {
             (
-                "按住 Shift 每次调整 10 像素  ·  Esc 返回",
+                "框选后按 V 调整选区。调整大小时，左上角保持不动。",
                 p.muted,
                 Icon::Keys,
             )
@@ -578,14 +756,15 @@ impl Launcher {
             )
         };
         let (icon_id, name) = if self.guide {
-            (Icon::Back, "返回")
+            (Icon::Back, "返回  Esc")
         } else {
             (Icon::Keys, "快捷键")
         };
         div()
-            .h(px(62.))
+            .h(px(58.))
+            .flex_none()
             .mx(px(22.))
-            .mt(px(18.))
+            .mt(px(14.))
             .border_t_1()
             .border_color(rgb(p.line))
             .flex()
@@ -652,33 +831,52 @@ fn keycap(key: &str, p: &Palette) -> Div {
 }
 
 fn shortcut_guide(p: &Palette) -> Div {
-    let column = |title: &'static str| {
-        div().flex_1().flex().flex_col().gap(px(6.)).child(
-            div()
-                .mb(px(3.))
-                .text_color(rgb(p.accent))
-                .font_weight(FontWeight::BOLD)
-                .child(title),
-        )
+    let heading = |title: &'static str| {
+        div()
+            .mb(px(3.))
+            .text_color(rgb(p.accent))
+            .font_weight(FontWeight::BOLD)
+            .child(title)
+    };
+    let column = |title| {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(heading(title))
     };
     let row = |label: &'static str, key| {
         div()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(32.))
+            .h(px(30.))
             .child(label)
             .child(keycap(key, p))
+    };
+    let adjustment = |label, single, ten| {
+        div()
+            .mt(px(8.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(heading(label))
+            .child(row("每次 1 像素", single))
+            .child(row("每次 10 像素", ten))
     };
     let mut common = column("截图操作");
     for (label, key) in [
         ("切换模式", "F1 – F4"),
         ("重试截图", "F5"),
         ("移动工具栏", "Tab"),
-        ("移动选区", "方向键"),
-        ("调整大小", "Ctrl + 方向键"),
         ("另存为", "Ctrl + S"),
         ("复制截图", "Enter"),
+        ("撤销", "Ctrl + Z"),
+        ("重做", "Ctrl + Y"),
     ] {
         common = common.child(row(label, key));
     }
@@ -686,7 +884,13 @@ fn shortcut_guide(p: &Palette) -> Div {
     for (_, _, label, key, _) in TOOLS {
         tools = tools.child(row(label, key));
     }
-    tools = tools.child(row("撤销", "Ctrl + Z"));
+    tools = tools.child(row("完成文字输入", "Ctrl + Enter"));
+    common = common.child(adjustment("移动选区", "方向键", "Shift + 方向键"));
+    tools = tools.child(adjustment(
+        "调整选区大小",
+        "Ctrl + 方向键",
+        "Ctrl + Shift + 方向键",
+    ));
     div()
         .mx(px(22.))
         .mt(px(8.))
@@ -700,7 +904,7 @@ fn shortcut_guide(p: &Palette) -> Div {
         .border_1()
         .border_color(rgb(p.line))
         .child(common)
-        .child(div().w(px(1.)).h(px(285.)).bg(rgb(p.line)))
+        .child(div().w(px(1.)).h(px(378.)).bg(rgb(p.line)))
         .child(tools)
 }
 
@@ -735,13 +939,14 @@ impl Launcher {
                     s.tooltip(|_, cx| cx.new(|_| Tip("剪贴板历史")).into())
                 })
         };
-        let nav = |title, glyph, cmd: Command, selected, index| {
+        let nav = |title, glyph, section, index| {
+            let selected = !self.settings.visible && self.library.section == section;
             item(title, title, glyph, selected, index).on_click(cx.listener(
                 move |this, _, w, cx| {
                     if this.library.confirming() {
                         return;
                     }
-                    this.library_command(cmd, w, cx)
+                    this.library_command(Command::Go(section), w, cx)
                 },
             ))
         };
@@ -756,37 +961,30 @@ impl Launcher {
             .gap(px(6.))
             .border_r_1()
             .border_color(rgb(p.line))
-            .child(nav(
-                "工具",
-                Icon::Grid,
-                Command::Tools,
-                !self.library.open && !self.settings.visible,
-                11,
-            ));
-        for (i, m) in plugins::DEFAULTS.into_iter().enumerate() {
-            let notes = m.view == Filter::Notes;
+            .child(nav("首页", Icon::Home, Section::Home, 11));
+        for (i, plugin) in plugins::active(&self.prefs).enumerate() {
             rail = rail.child(nav(
-                m.title,
-                m.icon,
-                Command::Enter(m),
-                !self.settings.visible
-                    && self.library.open
-                    && (self.library.filter == Filter::Notes) == notes,
+                plugin.title,
+                plugin.icon,
+                plugin.section,
                 12 + i as isize,
             ))
         }
-        rail.child(div().flex_1()).child(
-            item(
-                "settings",
-                "设置",
-                Icon::Settings,
-                self.settings.visible,
-                12 + plugins::DEFAULTS.len() as isize,
+        let index = 12 + plugins::CATALOG.len() as isize;
+        rail.child(div().flex_1())
+            .child(nav("插件市场", Icon::Grid, Section::Market, index))
+            .child(
+                item(
+                    "settings",
+                    "设置",
+                    Icon::Settings,
+                    self.settings.visible,
+                    index + 1,
+                )
+                .aria_keyshortcuts("Control+,")
+                .tooltip(|_, cx| cx.new(|_| Tip("设置 · Ctrl + ,")).into())
+                .on_click(cx.listener(|this, _, w, cx| this.open_settings(w, cx))),
             )
-            .aria_keyshortcuts("Control+,")
-            .tooltip(|_, cx| cx.new(|_| Tip("设置 · Ctrl + ,")).into())
-            .on_click(cx.listener(|this, _, w, cx| this.open_settings(w, cx))),
-        )
     }
 }
 impl Render for Launcher {
@@ -819,13 +1017,26 @@ impl Render for Launcher {
                         _ if matches!(this.prompt, Some(Prompt::Close { .. })) => {
                             ".local/previews/close.png"
                         }
+                        _ if this.library.scrolling_notes() => ".local/previews/notes-scroll.png",
                         _ if this.library.draft.is_some() => ".local/previews/note-edit.png",
-                        _ if this.library.previewing() => ".local/previews/clip-preview.png",
-                        _ if this.library.open && this.library.filter == Filter::Notes => {
-                            ".local/previews/notes.png"
+                        _ if this.library.has_clip_selection() => {
+                            ".local/previews/clip-selection.png"
                         }
-                        _ if this.library.open => ".local/previews/history.png",
+                        _ if this.library.previewing() => ".local/previews/clip-preview.png",
+                        _ if this.library.section == Section::Market => {
+                            ".local/previews/market.png"
+                        }
+                        _ if this.library.section == Section::Counter => {
+                            ".local/previews/counter.png"
+                        }
+                        _ if this.library.section == Section::Notes => ".local/previews/notes.png",
+                        _ if this.library.section == Section::History => {
+                            ".local/previews/history.png"
+                        }
                         _ if this.guide => ".local/previews/shortcuts.png",
+                        Preference::Light if plugins::COUNTER.enabled(&this.prefs) => {
+                            ".local/previews/home-tools.png"
+                        }
                         Preference::Light => ".local/previews/launcher-light.png",
                         Preference::Dark => ".local/previews/launcher-dark.png",
                         Preference::System => ".local/previews/launcher.png",
@@ -860,17 +1071,18 @@ impl Render for Launcher {
                                 cx,
                             ),
                             _ => {
-                                if let Some(plugin) =
-                                    plugins::DEFAULTS.into_iter().find(|p| p.shortcut == idx)
-                                {
-                                    this.library_command((plugin.quick)(), w, cx)
+                                let shortcut = plugins::active(&this.prefs)
+                                    .filter_map(|p| p.shortcut)
+                                    .find(|(i, _)| *i == idx);
+                                if let Some((_, command)) = shortcut {
+                                    this.library_command(command, w, cx)
                                 }
                             }
                         }
                         return;
                     }
                 }
-                if this.library.open {
+                if this.library.section != Section::Home {
                     this.library_key(e, w, cx);
                     return;
                 }
@@ -904,7 +1116,11 @@ impl Render for Launcher {
         let shell = div().flex().flex_1().min_h_0().child(self.rail(cx));
         let shell = if self.settings.visible {
             shell.child(self.settings.panel(self, cx))
-        } else if self.library.open {
+        } else if self.library.section == Section::Market {
+            shell.child(self.market_panel(cx))
+        } else if self.library.section == Section::Counter {
+            shell.child(self.counter_panel(cx))
+        } else if self.library.section.is_library() {
             shell.child(self.library_panel(window.viewport_size(), cx))
         } else {
             shell.child(
@@ -916,7 +1132,11 @@ impl Render for Launcher {
                     .when_else(
                         self.guide,
                         |s| s.child(shortcut_guide(p)),
-                        |s| s.child(self.capture_button(cx)).child(self.modes(cx)),
+                        |s| {
+                            s.child(self.capture_button(cx))
+                                .child(self.modes(cx))
+                                .when(!resume, |s| s.child(self.home_tools(cx)))
+                        },
                     )
                     .child(self.footer(cx)),
             )

@@ -29,7 +29,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, Window, div, img, prelude::*, px,
     rgb, rgba,
 };
-use product::Product;
+use product::{Exit, Product};
 use std::sync::Arc;
 use toolbar::Bar;
 pub(super) use toolbar::TOOLS;
@@ -77,7 +77,7 @@ pub(super) struct Overlay {
     dock: Option<(f32, f32)>,
     handle_offset: Option<(f32, f32)>,
     studio: studio::Studio,
-    discard: bool,
+    discard: Option<Exit>,
     recording: crate::demo::Options,
     language: crate::ocr::Language,
     prefs: super::options::CaptureOptions,
@@ -91,7 +91,7 @@ pub(super) struct Overlay {
     live_session: Option<live::Session>,
     product: Option<Product>,
     product_image: Option<Arc<RenderImage>>,
-    ocr_view: product::TextViewport,
+    expanded: bool,
     review: review::Review,
 }
 
@@ -119,7 +119,7 @@ impl Overlay {
         window.on_window_should_close(cx, move |w, cx| {
             view.update(cx, |overlay: &mut Overlay, cx| {
                 if matches!(overlay.product, Some(Product::Video(_))) && !overlay.closing {
-                    overlay.back(w, cx);
+                    overlay.leave(Exit::Close, w, cx);
                     return false;
                 }
                 overlay.live_session.is_none()
@@ -181,7 +181,7 @@ impl Overlay {
             dock: None,
             handle_offset: None,
             studio: Default::default(),
-            discard: false,
+            discard: None,
             recording: crate::demo::Options {
                 pointer: prefs.pointer,
                 ..Default::default()
@@ -202,7 +202,7 @@ impl Overlay {
             live_session: None,
             product: None,
             product_image: None,
-            ocr_view: Default::default(),
+            expanded: false,
             review: Default::default(),
         }
     }
@@ -657,7 +657,7 @@ impl Render for Overlay {
                     committed && self.mode == Mode::Shot && self.editor.tool == Tool::Select,
                     |s| {
                         s.tooltip(|_, cx| {
-                            cx.new(|_| Tip("方向键移动 · Ctrl + 方向键调整大小 · Shift 加速"))
+                            cx.new(|_| Tip("方向键移动，Ctrl + 方向键调整大小。每次 1 像素，加按 Shift 改为 10 像素。"))
                                 .into()
                         })
                     },
