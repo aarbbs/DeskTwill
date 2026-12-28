@@ -16,7 +16,7 @@ use std::{cell::Cell, rc::Rc};
 
 const LINE: f32 = 24.;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Scrollbar {
     grab: Rc<Cell<Option<Pixels>>>,
 }
@@ -148,18 +148,22 @@ pub(super) struct Field {
     caret_revision: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Kind {
+    Proxy,
+    Prefix,
+    TextCount,
+    ImageCount,
     Search,
     ToolSearch,
     Note,
-    Counter,
     Plugin,
     Ocr,
     Preview,
 }
 
 pub(super) trait FieldHost: EntityInputHandler + Sized + 'static {
-    fn focus_field(&mut self, search: bool, cx: &mut Context<Self>) -> bool;
+    fn focus_field(&mut self, kind: Kind, cx: &mut Context<Self>) -> bool;
     fn active_field(&mut self) -> Option<&mut Field>;
 }
 
@@ -229,7 +233,7 @@ impl Field {
             self.awaiting_position = false;
         }
         match key {
-            "enter" => self.buffer.replace(None, "\n", false, None),
+            "enter" => self.buffer.try_edit(None, "\n", false, None)?,
             "backspace" => self.buffer.delete(true),
             "delete" => self.buffer.delete(false),
             "home" if ctrl => self.buffer.move_to(0, mods.shift),
@@ -260,18 +264,13 @@ impl Field {
             "v" if ctrl => {
                 #[cfg(not(test))]
                 if let Some(value) = _cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let text = value.replace("\r\n", "\n").replace('\t', "    ");
+                    let text = value.replace("\r\n", "\n");
                     let text = if _search {
                         text.replace(['\n', '\r'], " ")
                     } else {
                         text
                     };
-                    if self.buffer.value().len() - self.buffer.selection().len() + text.len()
-                        > crate::annotation::text::MAX_BYTES
-                    {
-                        return Err("粘贴超出 16 KiB，请分段粘贴");
-                    }
-                    self.buffer.replace(None, &text, false, None);
+                    self.buffer.try_edit(None, &text, false, None)?;
                 }
             }
             _ => return Ok(false),
@@ -291,10 +290,17 @@ impl Field {
         let preview = matches!(kind, Kind::Preview);
         let active = active && !preview && self.editing();
         let (id, label, hint) = match kind {
-            Kind::ToolSearch => ("tool-search", "搜索工具", "搜索名称、功能或插件 ID"),
+            Kind::TextCount => ("history-count", "自定义文字条数", "自定义"),
+            Kind::ImageCount => ("history-image-count", "自定义图片条数", "自定义"),
+            Kind::Prefix => (
+                "accelerator-prefix",
+                "自定义加速地址",
+                "https://example.com/",
+            ),
+            Kind::Proxy => ("proxy-address", "代理地址", "例如 127.0.0.1:7890"),
+            Kind::ToolSearch => ("tool-search", "搜索插件", "搜索插件名称或功能"),
             Kind::Search => ("search", "搜索", "搜索内容"),
             Kind::Preview => ("clip-text", "剪贴板文字预览", ""),
-            Kind::Counter => ("count-body", "统计文本", "在这里输入或粘贴文本…"),
             Kind::Plugin => ("plugin-input", "插件输入", "输入或粘贴要处理的文本…"),
             Kind::Note => ("note-body", "便签正文", "写点什么…"),
             Kind::Ocr => ("ocr-body", "识别结果", "输入或粘贴文字…"),
@@ -364,6 +370,10 @@ impl Field {
         let drag_target = focus.clone();
         let input = div()
             .id(id)
+            .when(search, |s| {
+                s.role(gpui::Role::SearchInput)
+                    .aria_keyshortcuts("Control+F")
+            })
             .aria_label(label)
             .relative()
             .size_full()
@@ -376,7 +386,7 @@ impl Field {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    if !this.focus_field(search, cx) {
+                    if !this.focus_field(kind, cx) {
                         return;
                     }
                     w.focus(&target, cx);
@@ -441,7 +451,13 @@ impl Field {
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
-            .py(px(12.))
+            .py(px(if matches!(kind, Kind::TextCount | Kind::ImageCount) {
+                6.
+            } else if matches!(kind, Kind::Prefix | Kind::Proxy) {
+                7.
+            } else {
+                12.
+            }))
             .pl(px(15.))
             .pr(px(4.))
             .child(

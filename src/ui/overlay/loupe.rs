@@ -4,12 +4,14 @@ use crate::{clipboard, store::Clip};
 use gpui::{Bounds, ImageId, Task, canvas, fill, point, size};
 use std::time::Duration;
 
-const SIDE: usize = 36;
-const CENTER: usize = SIDE / 2;
+// An odd number of rows and columns centers the pointer on one whole pixel.
+const COLS: usize = 45;
+const ROWS: usize = 29;
 const ZOOM: f32 = 4.;
-const VIEW: f32 = SIDE as f32 * ZOOM;
-const WIDTH: f32 = VIEW + 20.;
-const HEIGHT: f32 = VIEW + 66.;
+const VIEW_W: f32 = COLS as f32 * ZOOM;
+const VIEW_H: f32 = ROWS as f32 * ZOOM;
+const WIDTH: f32 = VIEW_W + 12.;
+const HEIGHT: f32 = VIEW_H + 124.;
 const GAP: f32 = 16.;
 const OUTSIDE: u32 = 0x202020;
 
@@ -22,12 +24,13 @@ struct Sample {
 
 impl Sample {
     fn new(snap: &Snapshot, frame: ImageId, pointer: Point) -> Self {
-        let (x, y) = (pointer.x - CENTER as i32, pointer.y - CENTER as i32);
-        let area = Rect::new(x, y, x + SIDE as i32, y + SIDE as i32);
+        let x = pointer.x - (COLS / 2) as i32;
+        let y = pointer.y - (ROWS / 2) as i32;
+        let area = Rect::new(x, y, x + COLS as i32, y + ROWS as i32);
         let mut pixels = Bitmap {
-            width: SIDE as u32,
-            height: SIDE as u32,
-            bytes: bgra(OUTSIDE).repeat(SIDE * SIDE),
+            width: COLS as u32,
+            height: ROWS as u32,
+            bytes: bgra(OUTSIDE).repeat(COLS * ROWS),
         };
         // Preserve the offset at edges, including gaps between staggered monitors.
         for screen in &snap.scene.monitors {
@@ -37,7 +40,7 @@ impl Sample {
                     .expect("monitor inside frozen desktop");
             }
         }
-        let center = pixels.bytes.as_chunks::<4>().0[CENTER * SIDE + CENTER];
+        let center = pixels.bytes.as_chunks::<4>().0[ROWS / 2 * COLS + COLS / 2];
         Self {
             frame,
             pointer,
@@ -58,9 +61,9 @@ impl Sample {
     fn paint(&self, bounds: Bounds<gpui::Pixels>, w: &mut Window) {
         // Solid, pixel-snapped spans give nearest-neighbor zoom at any DPI without
         // filtering a texture or uploading a new GPU image on every mouse event.
-        let step = bounds.size.width / SIDE as f32;
+        let step = bounds.size.width / COLS as f32;
         let pixels = self.pixels.bytes.as_chunks::<4>().0;
-        for (y, row) in pixels.as_chunks::<SIDE>().0.iter().enumerate() {
+        for (y, row) in pixels.as_chunks::<COLS>().0.iter().enumerate() {
             let mut x = 0;
             for span in row.chunk_by(|a, b| a == b) {
                 let origin = bounds.origin + point(step * x as f32, step * y as f32);
@@ -88,6 +91,8 @@ impl Loupe {
             return sample.clone();
         }
         let sample = Arc::new(Sample::new(snap, frame, p));
+        // A copy confirmation belongs to this pixel and this frozen frame only.
+        self.feedback = None;
         self.sample = Some(sample.clone());
         sample
     }
@@ -178,7 +183,12 @@ impl Overlay {
         cx.notify();
     }
 
-    pub(super) fn loupe_panel(&mut self, m: Mapping, bar: &Bar) -> Div {
+    pub(super) fn loupe_panel(
+        &mut self,
+        m: Mapping,
+        bar: &Bar,
+        notice: Option<Bounds<f32>>,
+    ) -> Div {
         let sample = self.sample_color();
         let p = sample.pointer;
         let screen = self.snap.scene.monitor(p);
@@ -186,6 +196,7 @@ impl Overlay {
             point(bar.label_x, bar.label_y),
             size(148., 27.),
         )];
+        avoid.extend(notice);
         if !self.selection.dragging() && !self.editor.dragging() {
             let (x, y, k) = self.position_dock(m);
             avoid.push(Bounds::new(point(x, y), size(modes::DOCK_WIDTH * k, 46.)));
@@ -202,79 +213,104 @@ impl Overlay {
         let value = sample.value(self.loupe.as_rgb);
         let color = sample.color;
         let block = |x, y, width, height| at(x * k, y * k, width * k, height * k);
-        // An even grid has four central cells. Center the reticle on cell (18, 18)
-        // and leave the sampled pixel itself exposed.
-        let mid = (CENTER as f32 + 0.5) * ZOOM;
-        let mut lens = block(10., 10., VIEW, VIEW).child(
+        let (mx, my) = (VIEW_W / 2., VIEW_H / 2.);
+        let mut lens = block(6., 6., VIEW_W, VIEW_H).child(
             canvas(|_, _, _| (), move |bounds, _, w, _| sample.paint(bounds, w)).size_full(),
         );
-        for (start, end) in [(0., mid - 3.), (mid + 3., VIEW)] {
-            lens = lens
-                .child(block(start, mid + 0.5, end - start, 1.).bg(rgba(0x00000059)))
-                .child(block(mid + 0.5, start, 1., end - start).bg(rgba(0x00000059)))
-                .child(block(start, mid - 0.5, end - start, 1.).bg(rgb(0xffffff)))
-                .child(block(mid - 0.5, start, 1., end - start).bg(rgb(0xffffff)));
+        // Contrast on both light and dark samples. The inner 4×4 cell stays clear.
+        for (offset, tint) in [(0., 0x101624aa), (-1., 0xffffffed)] {
+            for (x, y, width, height) in [
+                (0., my + offset, mx - 5., 1.),
+                (mx + 5., my + offset, mx - 5., 1.),
+                (mx + offset, 0., 1., my - 5.),
+                (mx + offset, my + 5., 1., my - 5.),
+            ] {
+                lens = lens.child(block(x, y, width, height).bg(rgba(tint)));
+            }
         }
-        lens = lens
-            .child(
-                block(mid - 4., mid - 4., 8., 8.)
-                    .border_1()
-                    .border_color(rgba(0x00000099)),
-            )
-            .child(
-                block(mid - 3., mid - 3., 6., 6.)
-                    .border_1()
-                    .border_color(rgb(0xffffff)),
-            )
-            .child(
-                block(0., 0., VIEW, VIEW)
-                    .border_1()
-                    .border_color(rgba(0xffffff33)),
-            );
-        if let Some((message, _)) = &self.loupe.feedback {
+        for (r, tint) in [(5., 0x101624), (4., ACCENT), (3., 0x101624)] {
             lens = lens.child(
-                block(36., VIEW - 30., 72., 24.)
-                    .id("loupe-feedback")
-                    .role(gpui::Role::Label)
-                    .aria_label(*message)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba(0x202020eb))
-                    .rounded(px(6. * k))
-                    .child(*message),
+                block(mx - r, my - r, 2. * r, 2. * r)
+                    .border_1()
+                    .border_color(rgb(tint)),
             );
         }
+        let info = block(10., VIEW_H + 14., WIDTH - 20., 40.)
+            .id("loupe")
+            .role(gpui::Role::Label)
+            .aria_label(format!("{coords}  {value}"))
+            .aria_keyshortcuts("Shift F Control+C")
+            .font_family("Consolas")
+            .child(
+                block(0., 4., 30., 30.)
+                    .bg(rgb(color))
+                    .rounded(px(7. * k))
+                    .border_1()
+                    .border_color(rgba(0xffffff66)),
+            )
+            .child(
+                block(38., 0., WIDTH - 58., 21.)
+                    .text_size(px(if self.loupe.as_rgb { 13. * k } else { 16. * k }))
+                    .font_weight(FontWeight::BOLD)
+                    .child(value),
+            )
+            .child(
+                block(38., 20., WIDTH - 58., 18.)
+                    .text_color(rgb(0xb5bed1))
+                    .child(format!("X {}   Y {}", p.x, p.y)),
+            );
+        let hint = |y, key: &'static str, label: &'static str| {
+            block(10., VIEW_H + y, WIDTH - 20., 24.)
+                .flex()
+                .items_center()
+                .gap(px(10. * k))
+                .child(
+                    div()
+                        .w(px(57. * k))
+                        .rounded(px(5. * k))
+                        .border_1()
+                        .border_color(rgb(0x465064))
+                        .bg(rgb(0x2b3345))
+                        .text_center()
+                        .font_family("Segoe UI")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(key),
+                )
+                .child(
+                    div()
+                        .when(label == "已复制", |s| s.text_color(rgb(ACCENT)))
+                        .when(label == "复制失败", |s| s.text_color(rgb(RED)))
+                        .child(label),
+                )
+        };
+        let feedback = self.loupe.feedback.as_ref().map(|(text, _)| *text);
         // No occlusion, cursor overrides or mouse handlers on the panel.
         at(x, y, WIDTH * k, HEIGHT * k)
-            .bg(rgba(0x202020eb))
-            .rounded(px(8. * k))
-            .shadow_sm()
-            .text_color(rgb(0xe8e8e8))
-            .text_size(px(13. * k))
-            .line_height(px(19. * k))
+            .bg(rgb(0x191f2e))
+            .rounded(px(11. * k))
+            .shadow_md()
+            .text_color(rgb(0xf1f4fc))
+            .text_size(px(12.5 * k))
+            .line_height(px(18. * k))
+            .whitespace_nowrap()
             .child(lens)
+            .child(info)
+            .child(block(10., VIEW_H + 58., WIDTH - 20., 1.).bg(rgb(0x363e50)))
             .child(
-                block(10., VIEW + 16., VIEW, 42.)
-                    .id("loupe")
+                hint(65., "Shift", "切换 HEX / RGB")
+                    .id("loupe-format")
                     .role(gpui::Role::Label)
-                    .aria_label(format!("{coords}  {value}"))
-                    .aria_keyshortcuts("F Control+C")
-                    .font_family("Consolas")
-                    .whitespace_nowrap()
-                    .child(coords)
-                    .child(
-                        block(0., 25., 14., 14.)
-                            .bg(rgb(color))
-                            .rounded(px(3. * k))
-                            .border_1()
-                            .border_color(rgba(0xffffff55)),
-                    )
-                    .child(
-                        block(20., 22., VIEW - 20., 20.)
-                            .text_size(px(12.5 * k))
-                            .child(value),
-                    ),
+                    .aria_label("Shift 切换 HEX / RGB"),
+            )
+            .child(
+                hint(92., "Ctrl + C", feedback.unwrap_or("复制颜色值"))
+                    .id(if feedback.is_some() {
+                        "loupe-feedback"
+                    } else {
+                        "loupe-copy"
+                    })
+                    .role(gpui::Role::Label)
+                    .aria_label(feedback.unwrap_or("Ctrl + C 复制颜色值")),
             )
     }
 }
@@ -303,10 +339,10 @@ mod tests {
         for x in [desk.x, desk.right - 1] {
             for y in [desk.y, desk.bottom - 1] {
                 let sample = Sample::new(&snap, ImageId(1), Point::new(x, y));
-                assert_eq!((sample.pixels.width, sample.pixels.height), (36, 36));
+                assert_eq!((sample.pixels.width, sample.pixels.height), (45, 29));
                 for (i, &pixel) in sample.pixels.bytes.as_chunks::<4>().0.iter().enumerate() {
-                    let col = x + (i % 36) as i32 - 18;
-                    let row = y + (i / 36) as i32 - 18;
+                    let col = x + (i % COLS) as i32 - 22;
+                    let row = y + (i / COLS) as i32 - 14;
                     let expected = if desk.contains(Point::new(col, row)) {
                         [((row + 2) * 5 + col + 3) as u8, 123, 58, 255]
                     } else {
@@ -345,6 +381,18 @@ mod tests {
         let bar = Bounds::new(point(8., 196.), size(478., 48.));
         let (x, y, _) = place(m, desktop, Point::new(330, 235), &[dock, bar]);
         assert_eq!((x, y), (296., 250.));
+    }
+
+    #[test]
+    fn placement_keeps_the_return_action_visible() {
+        let desktop = Rect::new(0, 0, 900, 560);
+        let m = Mapping { desktop, scale: 1. };
+        let action = Bounds::new(point(234., 480.), size(432., 70.));
+        let p = Point::new(420, 300);
+        let (x, y, _) = place(m, desktop, p, &[action]);
+        let panel = Bounds::new(point(x, y), size(WIDTH, HEIGHT));
+        assert!(!panel.intersects(&action));
+        assert!(!panel.contains(&point(420., 300.)));
     }
 
     #[test]

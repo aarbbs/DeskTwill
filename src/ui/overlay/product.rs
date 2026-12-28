@@ -13,6 +13,8 @@ pub(super) enum Product {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Exit {
     Back,
+    Reselect,
+    Retry,
     Close,
 }
 
@@ -21,6 +23,26 @@ pub(super) enum Exit {
 fn fit(source: (f32, f32), space: (f32, f32)) -> (f32, f32) {
     let scale = (space.0 / source.0).min(space.1 / source.1);
     (source.0 * scale, source.1 * scale)
+}
+
+fn needs_confirmation(product: Option<&Product>, baseline: &str) -> bool {
+    match product {
+        Some(Product::Video(_)) => true,
+        Some(Product::Text(field)) => field.buffer.value() != baseline,
+        None => false,
+    }
+}
+
+#[test]
+fn changed_ocr_requires_confirmation() {
+    let mut field = Field::new("识别");
+    field.buffer.replace(None, "校对", false, None);
+    let product = Product::Text(Box::new(field));
+    assert!(needs_confirmation(Some(&product), "识别"));
+    assert!(!needs_confirmation(
+        Some(&Product::Text(Box::new(Field::new("原文")))),
+        "原文"
+    ));
 }
 
 impl Overlay {
@@ -35,7 +57,7 @@ impl Overlay {
             .items_center()
             .justify_center()
             .rounded(px(8.))
-            .button(p.dismiss)
+            .keyboard_button(p.dismiss, 1)
             .tooltip(|_, cx| cx.new(|_| Tip("关闭")).into())
             .child(icon(Icon::Close, 18., p.dismiss.fg))
             .on_click(cx.listener(|this, _, w, cx| this.leave(Exit::Close, w, cx)))
@@ -63,6 +85,9 @@ impl Overlay {
                 return;
             }
         };
+        // Retry swaps the button while the worker runs. Keep keyboard routing
+        // attached to the result page even when that element disappears.
+        w.focus(&self.focus, cx);
         self.busy = true;
         let previous = self.ocr_field().map(|d| d.buffer.value().to_owned());
         let ticket = self.ocr_ticket;
@@ -84,6 +109,9 @@ impl Overlay {
                 }
                 this.busy = false;
                 match result {
+                    Ok(value) if value.text.len() > crate::annotation::text::MAX_BYTES => {
+                        this.error = Some("识别结果超过 64 KiB，请缩小选区分段识别".into());
+                    }
                     Ok(value) => {
                         if let Some(Product::Text(field)) = &mut this.product {
                             let text = &mut field.buffer;
@@ -100,6 +128,8 @@ impl Overlay {
                             this.copied = false;
                             this.set_product(Product::Text(Box::new(Field::new(&value.text))));
                         }
+                        this.ocr_baseline = this.ocr_field().unwrap().buffer.value().to_owned();
+                        this.discard = None;
                         this.ocr_tag = value.tag;
                     }
                     Err(e) => this.error = Some(e.to_string()),
@@ -114,16 +144,44 @@ impl Overlay {
             return;
         }
         self.review.stop();
-        if matches!(self.product, Some(Product::Video(_))) && self.discard != Some(exit) {
+        if (self.busy && exit == Exit::Retry) || (self.ocr_field().is_some() && self.composing()) {
+            return;
+        }
+        if needs_confirmation(self.product.as_ref(), &self.ocr_baseline)
+            && (self.ocr_field().is_some() || self.discard != Some(exit))
+        {
+            if self.ocr_field().is_some() {
+                w.focus(&self.focus, cx);
+                self.expanded = false;
+                self.discard = Some(exit);
+                #[cfg(test)]
+                crate::ui::smoke::observed(match exit {
+                    Exit::Back => 1024,
+                    Exit::Reselect => 2048,
+                    Exit::Close => 4096,
+                    Exit::Retry => 8192,
+                });
+                cx.notify();
+                return;
+            }
             self.discard = Some(exit);
             self.error = Some(
                 match exit {
                     Exit::Close => "录屏尚未保存。再次关闭会丢弃视频，也可先保存 MP4。",
-                    Exit::Back => "再次确认将删除这段未保存的视频，也可直接保存",
+                    _ => "再次确认将删除这段未保存的视频，也可直接保存",
                 }
                 .into(),
             );
             cx.notify();
+            return;
+        }
+        self.finish_exit(exit, w, cx);
+    }
+
+    fn finish_exit(&mut self, exit: Exit, w: &mut Window, cx: &mut Context<Self>) {
+        self.discard = None;
+        if exit == Exit::Retry {
+            self.start_ocr(w, cx);
             return;
         }
         if self.busy && self.mode == Mode::Ocr {
@@ -134,7 +192,11 @@ impl Overlay {
             self.command(Action::Cancel, w, cx);
             return;
         }
-        self.discard = None;
+        w.focus(&self.focus, cx);
+        if exit == Exit::Reselect {
+            self.selection.reset();
+        }
+        self.ocr_baseline.clear();
         self.review = Default::default();
         self.product = None;
         if let Some(old) = self.product_image.take() {
@@ -264,12 +326,13 @@ impl Overlay {
                 .h(px(34.))
                 .flex()
                 .items_center()
-                .button(if self.busy { p.disabled } else { p.secondary })
+                .keyboard_button(if self.busy { p.disabled } else { p.secondary }, 1)
                 .child(label)
         };
         let toggle =
-            |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                if !this.composing() && !this.closing {
+            |this: &mut Self, _: &gpui::ClickEvent, w: &mut Window, cx: &mut Context<Self>| {
+                if !this.composing() && !this.closing && !this.busy {
+                    w.focus(&this.focus, cx);
                     this.expanded = !this.expanded;
                     cx.notify();
                 }
@@ -294,7 +357,20 @@ impl Overlay {
                     div()
                         .text_color(rgb(p.muted))
                         .text_size(px(13.))
-                        .child(self.ocr_tag.clone()),
+                        .id("ocr-language")
+                        .aria_description(self.ocr_tag.clone())
+                        .tooltip({
+                            let tag = self.ocr_tag.clone();
+                            move |_, cx| cx.new(|_| Tip(tag.clone())).into()
+                        })
+                        .child(format!(
+                            "本次识别 · {}",
+                            match self.ocr_tag.split('-').next() {
+                                Some("zh") => "中文",
+                                Some("en") => "英文",
+                                _ => &self.ocr_tag,
+                            }
+                        )),
                 )
             })
             .child(div().flex_1());
@@ -303,8 +379,14 @@ impl Overlay {
         } else {
             header = header
                 .child(
-                    chip(self.language.label()).on_click(cx.listener(|this, _, _, cx| {
+                    chip(match self.language {
+                        ocr::Language::Auto => "下次自动",
+                        ocr::Language::Chinese => "下次中文",
+                        ocr::Language::English => "下次英文",
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
                         if !this.busy {
+                            w.focus(&this.focus, cx);
                             this.language = this.language.next();
                             cx.notify();
                         }
@@ -312,7 +394,7 @@ impl Overlay {
                 )
                 .child(
                     chip(if self.busy { "识别中…" } else { "重试" })
-                        .on_click(cx.listener(|this, _, w, cx| this.start_ocr(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.leave(Exit::Retry, w, cx))),
                 );
         }
         let mut root = div()
@@ -320,6 +402,7 @@ impl Overlay {
             .size_full()
             .bg(rgb(p.base))
             .track_focus(&self.focus)
+            .tab_group()
             .font(ui_font())
             .text_size(px(14.))
             .line_height(px(21.))
@@ -380,7 +463,7 @@ impl Overlay {
         let Some(Product::Text(field)) = &mut self.product else {
             unreachable!()
         };
-        let count = field.buffer.value().chars().count();
+        let count = field.buffer.characters();
         let body = field.render(Kind::Ocr, !self.closing, &self.focus, cx);
         let top = 64. + source_h + 46.;
         root = root
@@ -400,7 +483,8 @@ impl Overlay {
                     .child(
                         div()
                             .id("expand-source")
-                            .button(p.quiet)
+                            .aria_label("放大原图")
+                            .keyboard_button(p.quiet, 1)
                             .px(px(8.))
                             .h(px(30.))
                             .rounded(px(7.))
@@ -426,6 +510,34 @@ impl Overlay {
                     .child("已复制到剪贴板"),
             );
         }
+        if let Some(exit) = self.discard {
+            return root.child(
+                footer
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(p.warning))
+                            .child("校对内容尚未复制"),
+                    )
+                    .child(chip("继续编辑").on_click(cx.listener(|this, _, w, cx| {
+                        w.focus(&this.focus, cx);
+                        this.discard = None;
+                        cx.notify();
+                    })))
+                    .child(
+                        chip(if exit == Exit::Retry {
+                            "放弃并重试"
+                        } else {
+                            "放弃修改"
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.discard == Some(exit) && !this.composing() {
+                                this.finish_exit(exit, w, cx);
+                            }
+                        })),
+                    ),
+            );
+        }
         let hint = div()
             .flex_1()
             .min_w_0()
@@ -440,9 +552,9 @@ impl Overlay {
             }))
             .child(self.error.clone().unwrap_or_else(|| {
                 if width > 530. && !field.editing() {
-                    "点击识别结果定位光标，或按方向键开始编辑".into()
+                    "请核对数字和标点，点击结果或按方向键编辑".into()
                 } else if width > 530. {
-                    "Ctrl + Z 撤销修改".into()
+                    "请核对数字和标点 · Ctrl + Z 撤销修改".into()
                 } else {
                     String::new()
                 }
@@ -452,8 +564,7 @@ impl Overlay {
                 .child(hint)
                 .child(chip("重选").on_click(cx.listener(|this, _, w, cx| {
                     if !this.busy && !this.composing() {
-                        this.leave(Exit::Back, w, cx);
-                        this.selection.reset();
+                        this.leave(Exit::Reselect, w, cx);
                     }
                 })))
                 .child(
@@ -466,7 +577,7 @@ impl Overlay {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .button(if can_copy { p.primary } else { p.disabled })
+                        .keyboard_button(if can_copy { p.primary } else { p.disabled }, 1)
                         .when(can_copy, |s| {
                             s.on_click(cx.listener(|this, _, w, cx| {
                                 this.publish_product(Action::Copy, w, cx)

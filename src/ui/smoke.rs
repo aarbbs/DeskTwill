@@ -298,7 +298,7 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     let mut db = Store::open(dir).unwrap();
     assert!(db.recording().unwrap().is_none());
     let bounds = launcher_rect(h);
-    tap(234, 461); // Home opens a fresh note, ready for input.
+    tap(610, 220); // Home opens a fresh note, ready for input.
     pause(220);
     assert_eq!(launcher_rect(h), bounds);
     type_text(h, "周五的分享会");
@@ -314,19 +314,22 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         "周五的分享会\n整理截图，补上操作说明。"
     );
     preview();
-    tap(36, 534);
-    tap(36, 163); // Leave settings via the rail, preserving the selected draft.
-    assert_eq!(launcher_rect(h), bounds);
-    tap(699, 87);
-    assert!(db.index(Filter::Notes, "").unwrap()[0].pinned);
-    tap(821, 87);
+    tap(802, 94);
     preview();
-    tap(36, 230);
+    tap(120, 94);
+    tap(36, 507);
+    tap(36, 230); // Leave settings via the rail, preserving the selected draft.
     assert_eq!(launcher_rect(h), bounds);
-    tap(297, 77);
+    tap(695, 153);
+    assert!(db.index(Filter::Notes, "").unwrap()[0].pinned);
+    tap(815, 153);
+    preview();
+    tap(36, 296);
+    assert_eq!(launcher_rect(h), bounds);
+    tap(704, 94);
     assert!(db.recording().unwrap().is_none());
     preview();
-    tap(614, 361);
+    tap(578, 334);
     let generation = db.recording().unwrap().expect("explicit opt-in");
     db.record(generation, Clip::Text("会议室 3A  ·  下午两点".into()))
         .unwrap();
@@ -337,25 +340,25 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         Clip::Text("出行清单：车票、相机、充电器".into()),
     )
     .unwrap();
-    tap(109, 164);
+    tap(120, 182);
     pause(200);
     key(h, VK_ESCAPE);
     pause(180);
     preview();
-    tap(152, 260);
+    tap(152, 286);
     pause(200);
     preview();
     #[cfg(feature = "visual-tests")]
     assert!(std::path::Path::new(".local/previews/clip-preview.png").is_file());
     let before = db.index(Filter::All, "").unwrap();
-    tap(819, 87); // Reuse the image and keep its preview selected.
+    tap(819, 153); // Reuse the image and keep its preview selected.
     pause(180);
     let after = db.index(Filter::All, "").unwrap();
     assert_eq!(after.len(), before.len());
     assert_eq!(after[0].id, before[1].id);
-    tap(153, 260);
+    tap(153, 286);
     pause(200);
-    tap(811, 87); // Reuse the text that is now second.
+    tap(811, 153); // Reuse the text that is now second.
     pause(180);
     let after = db.index(Filter::All, "").unwrap();
     assert_eq!(after.len(), before.len());
@@ -369,14 +372,14 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         Some("出行清单：车票、相机、充电器")
     );
     // A preview supports selection, but never accepts editing or writes to the system clipboard.
-    tap(153, 209);
+    tap(153, 231);
     pause(200);
     // In the 96-DPI fixture the three insertion stops are 出行|清|单|：.
-    let mut excerpt_drag = [(419, 150), (436, 150), (453, 150)];
+    let mut excerpt_drag = [(430, 218), (445, 218), (460, 218)];
     drag(h, &excerpt_drag);
     type_text(h, "不可改");
     preview();
-    tap(811, 87);
+    tap(811, 153);
     assert_eq!(
         crate::clipboard::COPIED_TEXT
             .lock()
@@ -393,49 +396,59 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     // A backwards drag also limits "转为便签" to the selection.
     excerpt_drag.reverse();
     drag(h, &excerpt_drag);
-    tap(675, 87);
+    tap(675, 153);
     pause(180);
     let excerpt = db.index(Filter::Notes, "清单").unwrap();
     assert_eq!(excerpt.len(), 1);
     assert_eq!(db.note(excerpt[0].id).unwrap(), "清单");
-    tap(36, 230);
+    tap(36, 296);
     pause(180);
     println!("Read-only history preview copied and converted only the selected characters");
     // Select a non-leading search hit by keyboard, then convert it.
-    tap(176, 120);
+    tap(176, 142);
     type_text(h, "会议室");
     pause(350);
     key(h, VK_RETURN);
     pause(320);
-    tap(713, 87);
+    tap(713, 153);
     key(h, VK_ESCAPE);
     pause(160);
     let saved = db.index(Filter::Notes, "").unwrap();
     assert_eq!(saved.len(), 3);
     assert!(db.note(saved[1].id).unwrap().starts_with("会议室"));
-    tap(36, 230);
+    tap(36, 296);
     assert_eq!(launcher_rect(h), bounds);
-    tap(297, 77);
+    tap(704, 94);
     assert!(db.recording().unwrap().is_none());
-    tap(297, 77);
-    tap(614, 361);
+    tap(704, 94);
+    tap(578, 334);
     let generation = db.recording().unwrap().unwrap();
-    tap(36, 468);
-    tap(810, 287); // Disable the history plugin while recording.
+    tap(36, 444);
+    tap(752, 387); // Disable the history plugin while recording.
     assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
     assert!(!db.record(generation, Clip::Text("late".into())).unwrap());
-    tap(810, 287);
+    tap(752, 387);
     assert!(options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
-    tap(745, 287);
+    tap(695, 387);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 3);
-    tap(36, 534);
-    tap(146, 219);
-    tap(671, 200);
-    assert_eq!(db.limit().unwrap(), 25);
-    tap(800, 200);
-    assert_eq!(db.limit().unwrap(), 100);
+    tap(802, 94);
+    preview();
+    tap(390, 247);
+    assert_eq!(db.limit().unwrap(), 500);
+    tap(473, 247);
+    assert_eq!(db.limit().unwrap(), 1000);
+    let custom_limit = || {
+        tap(741, 247);
+        key(h, VK_END);
+        for _ in 0..5 {
+            key(h, VK_BACK);
+        }
+        type_text(h, "24");
+        key(h, VK_RETURN);
+        pause(220);
+    };
     // A reduction below the number of records must wait for confirmation.
     db.set_recording(true).unwrap();
     let g = db.recording().unwrap().unwrap();
@@ -443,26 +456,26 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         db.record(g, Clip::Text(format!("临时记录 {i}"))).unwrap();
     }
     db.set_recording(false).unwrap();
-    tap(671, 200);
-    assert_eq!(db.limit().unwrap(), 100);
+    custom_limit();
+    assert_eq!(db.limit().unwrap(), 1000);
     key(h, VK_ESCAPE);
     pause(140);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 27);
-    tap(671, 200);
+    custom_limit();
     preview();
-    tap(794, 359);
-    assert_eq!(db.limit().unwrap(), 25);
+    tap(578, 334);
+    assert_eq!(db.limit().unwrap(), 24);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 25);
-    tap(800, 200);
+    tap(473, 247);
     key(h, VK_ESCAPE);
     pause(150);
     println!("History limit changes requested confirmation only before trimming actual records");
-    tap(304, 541);
+    tap(304, 508);
     key(h, VK_ESCAPE);
     pause(160);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 25);
-    tap(304, 541);
-    tap(614, 361);
+    tap(304, 508);
+    tap(578, 334);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 0);
     assert_eq!(db.index(Filter::Notes, "").unwrap().len(), 3);
     // A full list is navigable without paging. Editing the final item verifies
@@ -481,13 +494,14 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     }
     let last = db.index(Filter::Notes, "").unwrap().last().unwrap().id;
     let original = db.note(last).unwrap();
-    tap(36, 163);
+    tap(36, 230);
     wheel(h, 190, 265, -100);
-    tap(170, 483);
+    tap(170, 451);
+    tap(815, 153); // An unchanged note must stay selected when Finish is pressed.
     preview();
     type_text(h, "误触");
     key(h, VK_DELETE);
-    tap(384, 151);
+    tap(405, 220);
     type_text(h, "已核对");
     pause(850);
     assert_eq!(db.note(last).unwrap(), format!("已核对{original}"));
@@ -499,6 +513,33 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     println!(
         "Local notes, autosave, pinning, opt-in, conversion, pause and clear verified with synthetic data"
     );
+}
+
+#[cfg(feature = "visual-tests")]
+fn settings_frame(name: &str) -> image::RgbaImage {
+    image::open(format!(".local/previews/settings-{name}.png"))
+        .unwrap()
+        .into_rgba8()
+}
+
+#[cfg(feature = "visual-tests")]
+fn assert_local_change(before: &image::RgbaImage, after: &image::RgbaImage, regions: &[[u32; 4]]) {
+    assert_eq!(before.dimensions(), after.dimensions());
+    let mut changes = 0;
+    for (x, y, color) in before.enumerate_pixels() {
+        if color != after.get_pixel(x, y) {
+            let x = x * super::MAIN_WIDTH / before.width();
+            let y = y * super::MAIN_HEIGHT / before.height();
+            assert!(
+                regions
+                    .iter()
+                    .any(|&[l, t, r, b]| (l..r).contains(&x) && (t..b).contains(&y)),
+                "unrelated setting changed at {x}, {y}"
+            );
+            changes += 1;
+        }
+    }
+    assert!(changes > 100, "missing visible feedback");
 }
 
 fn exercise(theme_path: &std::path::Path) {
@@ -544,110 +585,174 @@ fn exercise(theme_path: &std::path::Path) {
             pause(175);
         }
     };
-    press(36, 534);
+    press(36, 507);
     assert!(
         !theme_path.exists(),
         "welcome must block background controls"
     );
-    press(545, 362);
+    press(520, 362);
     press(591, 421);
     pause(130);
     let db = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
     let prefs = || options::Options::load(&db).unwrap();
     assert!(prefs().onboarded);
     assert!(db.recording().unwrap().is_none());
-    assert_eq!(db.limit().unwrap(), 50);
+    assert_eq!(db.limit().unwrap(), 1000);
     println!("Welcome accepted with no automatic opt-in");
+    press(43, 564);
+    preview();
+    key(h, VK_ESCAPE);
+    pause(150);
     for (x, expected) in [(742, "light"), (810, "dark"), (673, "system")] {
-        press(36, 534);
+        press(36, 507);
         assert!(find("DeskTwill · 设置", false).is_null());
         assert_eq!(launcher_rect(h), bounds);
         preview();
-        press(x, 126);
+        press(x, 186);
         assert_eq!(std::fs::read_to_string(theme_path).unwrap(), expected);
         press(36, 95);
         assert_eq!(launcher_rect(h), bounds);
         preview();
         if expected == "light" {
-            press(36, 468);
+            press(36, 444);
             assert_eq!(launcher_rect(h), bounds);
             preview();
             assert!(prefs().plugin_seen.is_empty());
             press(36, 95);
-            press(610, 404); // Home announcements lead to the market list.
+            press(596, 92); // Home announcements lead to the market list.
             assert!(prefs().plugin_seen.is_empty());
-            press(680, 280); // Open just the clipboard release notes.
+            press(625, 387); // Open the clipboard release notes on the third row.
             assert_eq!(prefs().plugin_seen.len(), 1);
             assert!(prefs().plugin_seen.contains_key("clipboard"));
-            assert!(prefs().plugins.is_empty());
+            assert_eq!(prefs().plugins.len(), 3);
             assert!(db.recording().unwrap().is_none());
             key(h, VK_ESCAPE);
             pause(180);
-            press(36, 534);
+            press(36, 507);
             key(h, VK_ESCAPE);
             pause(180);
-            press(815, 90); // Show only disabled plugins.
-            press(810, 177);
-            assert!(prefs().plugins["text-count"]);
             press(36, 95);
-            preview();
-            press(742, 464); // Enabled counter on the home screen.
-            type_text(h, "DeskTwill 使用指南");
-            key(h, VK_RETURN);
-            pause(80);
-            type_text(h, "整理截图，补上操作说明。");
-            pause(800);
-            preview();
-            assert_eq!(db.index(crate::store::Filter::Notes, "").unwrap().len(), 0);
-            press(36, 468);
-            press(810, 397);
-            assert!(!prefs().plugins["text-count"]);
-            press(36, 95);
-            println!("Plugin filters, activation, scratch text and deactivation verified");
+            assert!(prefs().sidebar_order.is_empty());
+            assert!(prefs().plugins.values().all(|enabled| *enabled));
+            println!("Fresh profile has only the three enabled built-in tools");
         }
     }
-    press(36, 534);
-    for y in [87, 131, 175, 219, 263, 307] {
+    press(36, 507);
+    for y in [146, 186, 226] {
         press(146, y);
         preview();
-        match y {
-            87 => {
-                press(712, 281);
-                assert_eq!(prefs().closing, options::Closing::Tray);
-                press(624, 281);
-                assert_eq!(prefs().closing, options::Closing::Ask);
-            }
-            131 => {
-                press(823, 218);
-                key(h, VK_F6);
-                pause(160);
-                assert_eq!(prefs().keys[1], "F6");
-                press(823, 218);
-                key(h, VK_F2);
-                pause(160);
-                assert_eq!(prefs().keys[1], "F2");
-            }
-            175 => {
-                press(822, 244);
-                assert!(prefs().capture.pointer);
-                press(822, 244);
-                assert!(!prefs().capture.pointer);
-            }
-            219 => {
-                assert_eq!(db.limit().unwrap(), 50);
-                press(800, 200);
-                assert_eq!(db.limit().unwrap(), 100);
-            }
-            _ => {}
+        if y == 146 {
+            press(712, 341);
+            assert_eq!(prefs().closing, options::Closing::Tray);
+            press(624, 341);
+            assert_eq!(prefs().closing, options::Closing::Ask);
         }
     }
-    press(146, 87);
+    assert!(prefs().auto_check && prefs().notify_update && prefs().show_changes);
+    press(812, 348);
+    press(812, 407);
+    assert!(!prefs().notify_update && !prefs().show_changes);
+    press(812, 348);
+    press(812, 407);
+    press(810, 467);
+    assert!(prefs().channel == updates::Channel::Beta);
+    press(746, 467);
+    assert!(prefs().channel == updates::Channel::Stable);
+    press(803, 94);
+    preview();
+    press(410, 393);
+    type_text(h, "127.0.0.1:7890");
+    key(h, VK_RETURN);
+    pause(180);
+    assert_eq!(prefs().network.proxy, "http://127.0.0.1:7890");
+    #[cfg(feature = "visual-tests")]
+    let before_toggle = {
+        preview();
+        settings_frame("network")
+    };
+    press(817, 458);
+    assert!(prefs().manual_only);
+    #[cfg(feature = "visual-tests")]
+    {
+        preview();
+        // The switch and the connection status in the footer change together.
+        assert_local_change(
+            &before_toggle,
+            &settings_frame("network"),
+            &[[780, 434, 850, 484], [740, 548, 880, 580]],
+        );
+    }
+    press(817, 458);
+    assert!(!prefs().manual_only);
+    preview();
+    press(146, 146);
+    press(36, 164);
+    press(802, 94);
+    preview();
+    press(822, 304);
+    assert!(prefs().capture.pointer);
+    press(822, 304);
+    assert!(!prefs().capture.pointer);
+    press(146, 186);
+    preview();
+    press(823, 278);
+    key(h, VK_F6);
+    pause(160);
+    assert_eq!(prefs().keys[1], "F6");
+    press(823, 278);
+    key(h, VK_F2);
+    pause(160);
+    assert_eq!(prefs().keys[1], "F2");
+    press(36, 292);
+    press(802, 94);
+    preview();
+    assert_eq!(db.limit().unwrap(), 1000);
+    #[cfg(feature = "visual-tests")]
+    let normal = settings_frame("privacy");
+    #[cfg(feature = "visual-tests")]
+    {
+        mouse(h, WM_MOUSEMOVE, 556 * dpi / 96, 247 * dpi / 96);
+        key(h, VK_F9);
+        pause(180);
+        let hover = settings_frame("privacy-hover");
+        assert_local_change(&normal, &hover, &[[510, 224, 605, 269]]);
+    }
+    press(556, 348);
+    preview();
+    #[cfg(feature = "visual-tests")]
+    assert_local_change(&normal, &settings_frame("privacy"), &[[250, 282, 862, 378]]);
+    let images = db.category_usage(true).unwrap();
+    assert_eq!(images.limit, 200);
+    assert_eq!(db.limit().unwrap(), 1000);
+    press(473, 348);
+    press(639, 247);
+    assert_eq!(db.limit().unwrap(), 5000);
+    press(741, 247);
+    type_text(h, "7654");
+    press(741, 348);
+    type_text(h, "87");
+    press(820, 348);
+    assert_eq!(db.category_usage(true).unwrap().limit, 87);
+    assert_eq!(
+        db.limit().unwrap(),
+        5000,
+        "the text draft should stay pending"
+    );
+    press(741, 247);
+    key(h, VK_RETURN);
+    pause(220);
+    assert_eq!(db.limit().unwrap(), 7654);
+    press(473, 247);
+    press(473, 348);
+    assert_eq!(db.limit().unwrap(), 1000);
+    assert_eq!(db.category_usage(true).unwrap().limit, 100);
+    preview();
     key(h, VK_ESCAPE);
     pause(220);
     assert_eq!(launcher_rect(h), bounds);
     press(850, 30);
     preview();
-    press(36, 534);
+    press(36, 507);
     key(h, VK_TAB);
     pause(100);
     key(h, VK_SPACE);
@@ -656,37 +761,40 @@ fn exercise(theme_path: &std::path::Path) {
     pause(160);
     assert_eq!(prefs().closing, options::Closing::Ask);
     drop(db);
-    press(815, 549);
+    press(36, 164);
+    preview();
+    press(815, 510);
     preview();
     #[cfg(feature = "visual-tests")]
     assert!(std::path::Path::new(".local/previews/shortcuts.png").is_file());
     key(h, VK_ESCAPE);
     pause(250);
-    press(36, 534);
-    press(815, 126);
+    press(36, 507);
+    press(815, 186);
     key(h, VK_ESCAPE);
     pause(200);
     assert_eq!(std::fs::read_to_string(theme_path).unwrap(), "dark");
     assert_eq!(CALLS.load(Ordering::SeqCst), 0);
-    println!("Single-window settings: six pages, return, theme, shortcuts and preferences");
+    println!("Host and plugin settings, return, theme, shortcuts and preferences verified");
+    press(36, 95);
     exercise_library(h, dpi, theme_path.parent().unwrap());
-    launcher::packages::stage_sample(false, "unique-lines");
+    launcher::packages::stage_sample(false, "test-echo");
     let packages = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
-    press(36, 468);
-    press(810, 503);
-    assert!(packages.plugin_history("unique-lines").unwrap().is_empty());
+    press(36, 444);
+    press(810, 515);
+    assert!(packages.plugin_history("test-echo").unwrap().is_empty());
     press(812, 162);
     pause(250);
     assert_eq!(packages.packages().unwrap()[0].1, "1.0.0");
-    assert_eq!(packages.plugin_history("unique-lines").unwrap().len(), 1);
+    assert_eq!(packages.plugin_history("test-echo").unwrap().len(), 1);
     let prefs = || options::Options::load(&packages).unwrap();
     press(36, 95);
     preview();
     let check_tool = |text: &str| {
         type_text(h, text);
-        press(818, 136);
+        press(818, 144);
         pause(200);
-        press(803, 338);
+        press(803, 321);
         assert_eq!(
             crate::clipboard::COPIED_TEXT
                 .lock()
@@ -698,30 +806,58 @@ fn exercise(theme_path: &std::path::Path) {
         key(h, VK_ESCAPE);
         pause(180);
     };
-    press(36, 296);
+    press(36, 338);
     check_tool("侧栏");
-    press(742, 464); // Escape from the rail should have returned home.
+    press(610, 338); // Escape from the rail should have returned home.
     check_tool("首页");
-    press(36, 360);
+    press(220, 146);
+    type_text(h, "回显");
     preview();
-    type_text(h, "去重");
     key(h, VK_RETURN);
     pause(180);
     check_tool("搜索");
     press(810, 92);
     preview();
-    press(825, 155);
+    // The item follows the pointer, but cancelling before release must never write preferences.
+    let previous = prefs().sidebar_order;
+    mouse(h, WM_MOUSEMOVE, 285, 226);
+    mouse(h, WM_LBUTTONDOWN, 285, 226);
+    unsafe {
+        PostMessageW(h, WM_MOUSEMOVE, 1, 285 | (332 << 16));
+    }
+    pause(300);
+    #[cfg(feature = "visual-tests")]
+    {
+        key(h, VK_F10);
+        pause(180);
+    }
+    key(h, VK_ESCAPE);
+    pause(130);
+    mouse(h, WM_LBUTTONUP, 285, 332);
+    pause(300);
+    assert_eq!(prefs().sidebar_order, previous);
+    press(810, 290);
     assert!(prefs().sidebar_hidden.contains("notes"));
-    press(805, 287);
-    assert_eq!(prefs().sidebar_order[0], "notes");
+    pause(180);
+    press(810, 418);
+    assert_eq!(prefs().sidebar_order[1], "notes");
     assert!(prefs().sidebar_hidden.is_empty());
-    press(760, 155);
-    assert_eq!(prefs().sidebar_order[0], "clipboard");
-    press(760, 155);
+    pause(180);
+    press(708, 290);
     assert_eq!(prefs().sidebar_order[0], "notes");
+    pause(180);
+    press(738, 226);
+    assert_eq!(prefs().sidebar_order[0], "capture");
+    pause(180);
+    drag(h, &[(285, 290), (285, 261), (285, 234), (285, 226)]);
+    pause(300);
+    assert_eq!(prefs().sidebar_order[0], "notes");
+    drag(h, &[(285, 226), (285, 270), (285, 290)]);
+    pause(300);
+    assert_eq!(prefs().sidebar_order[0], "capture");
     key(h, VK_ESCAPE);
     pause(180);
-    press(36, 468);
+    press(36, 444);
     println!(
         "Installed plugin verified from homepage, sidebar and search, with persisted ordering"
     );
@@ -731,25 +867,25 @@ fn exercise(theme_path: &std::path::Path) {
     type_text(h, "杭州");
     key(h, VK_RETURN);
     type_text(h, "上海");
-    press(818, 136);
+    press(818, 144);
     pause(250);
     preview();
-    press(803, 338);
+    press(803, 321);
     assert_eq!(
         crate::clipboard::COPIED_TEXT
             .lock()
             .unwrap()
             .take()
             .as_deref(),
-        Some("上海\n杭州")
+        Some("上海\n杭州\n上海")
     );
-    press(36, 158); // Navigate directly to notes, then reopen the tool.
-    press(36, 468);
+    press(36, 230); // Navigate directly to notes, then reopen the tool.
+    press(36, 444);
     press(682, 162);
     type_text(h, "苏州");
-    press(818, 136);
+    press(818, 144);
     pause(250);
-    press(803, 338);
+    press(803, 321);
     assert_eq!(
         crate::clipboard::COPIED_TEXT
             .lock()
@@ -761,15 +897,15 @@ fn exercise(theme_path: &std::path::Path) {
     );
     key(h, VK_ESCAPE);
     pause(180);
-    launcher::packages::stage_sample(true, "unique-lines");
-    press(810, 503);
+    launcher::packages::stage_sample(true, "test-echo");
+    press(810, 515);
     preview();
     press(565, 162); // Preview an update without adding it to local history.
-    assert_eq!(packages.plugin_history("unique-lines").unwrap().len(), 1);
+    assert_eq!(packages.plugin_history("test-echo").unwrap().len(), 1);
     press(628, 172); // Update directly from this plugin's log.
     pause(250);
     assert_eq!(packages.packages().unwrap()[0].1, "1.0.1");
-    let releases = packages.plugin_history("unique-lines").unwrap();
+    let releases = packages.plugin_history("test-echo").unwrap();
     assert_eq!(releases.len(), 2);
     assert_eq!(releases[0].version, "1.0.1");
     assert_eq!(releases[1].version, "1.0.0");
@@ -778,20 +914,20 @@ fn exercise(theme_path: &std::path::Path) {
             .iter()
             .all(|r| r.was_installed && r.installed_on.is_some())
     );
-    press(810, 88); // Back to the list, reopen the saved history.
+    press(120, 88); // Back to the list, reopen the saved history.
     press(621, 162);
     preview();
     key(h, VK_ESCAPE);
     pause(180);
     press(812, 162);
-    press(794, 162);
+    press(578, 334);
     assert!(packages.packages().unwrap().is_empty());
     // Use a fresh identity for a direct first install of the latest artifact.
-    launcher::packages::stage_sample(true, "fresh-lines");
-    press(810, 503);
+    launcher::packages::stage_sample(true, "fresh-echo");
+    press(810, 515);
     press(812, 162);
     pause(250);
-    let fresh = packages.plugin_history("fresh-lines").unwrap();
+    let fresh = packages.plugin_history("fresh-echo").unwrap();
     assert_eq!(fresh.len(), 2);
     assert!(fresh[0].was_installed && fresh[0].installed_on.is_some());
     assert!(!fresh[1].was_installed && fresh[1].installed_on.is_none());
@@ -805,55 +941,106 @@ fn exercise(theme_path: &std::path::Path) {
         rusqlite::Connection::open(theme_path.parent().unwrap().join("desktwill.sqlite3")).unwrap();
     old_profile
         .execute_batch(
-            "DELETE FROM plugin_releases WHERE id='fresh-lines' AND was_installed=0;
-         UPDATE plugin_releases SET sequence=NULL WHERE id='fresh-lines';",
+            "DELETE FROM plugin_releases WHERE id='fresh-echo' AND was_installed=0;
+         UPDATE plugin_releases SET sequence=NULL WHERE id='fresh-echo';",
         )
         .unwrap();
     drop(old_profile);
-    let before = packages.module("fresh-lines", "1.0.1").unwrap();
+    let before = packages.module("fresh-echo", "1.0.1").unwrap();
     press(621, 162);
-    assert_eq!(packages.plugin_history("fresh-lines").unwrap().len(), 1);
+    assert_eq!(packages.plugin_history("fresh-echo").unwrap().len(), 1);
     press(816, 252); // 补齐日志
     pause(250);
-    assert_eq!(packages.plugin_history("fresh-lines").unwrap(), fresh);
-    assert_eq!(packages.module("fresh-lines", "1.0.1").unwrap(), before);
+    assert_eq!(packages.plugin_history("fresh-echo").unwrap(), fresh);
+    assert_eq!(packages.module("fresh-echo", "1.0.1").unwrap(), before);
     key(h, VK_ESCAPE);
     pause(180);
     press(812, 162);
-    press(794, 162);
+    press(578, 334);
     assert!(packages.packages().unwrap().is_empty());
-    for id in ["demo-one", "demo-two", "demo-three"] {
-        launcher::packages::stage_sample(true, id);
-        press(810, 503);
+    for id in ["demo-one", "demo-two", "demo-three"]
+        .map(String::from)
+        .into_iter()
+        .chain((0..14).map(|i| format!("tail-{i}")))
+    {
+        launcher::packages::stage_sample(true, &id);
+        press(810, 515);
         press(812, 162);
         pause(250);
     }
-    assert_eq!(packages.packages().unwrap().len(), 3);
+    assert_eq!(packages.packages().unwrap().len(), 17);
     // Four shortcuts leave the bottom controls accessible. Two independent
     // tools with the same display name must never share their scratch buffers.
-    press(36, 273);
+    press(36, 342);
     type_text(h, "不能泄漏");
-    press(36, 329);
+    press(36, 95);
+    press(236, 449);
     check_tool("直接切换");
-    press(36, 392);
+    preview();
+    key(h, VK_NEXT); // The last row of home cards starts below the viewport.
+    pause(180);
+    press(229, 518);
+    check_tool("滚动到底部");
+    press(220, 146);
     type_text(h, "demo-two");
     key(h, VK_RETURN);
     pause(180);
     check_tool("更多工具");
-    press(805, 212); // Pin an overflow result directly from the filtered list.
-    assert_eq!(prefs().sidebar_order[0], "demo-two");
-    press(36, 534);
-    press(146, 263);
+    let previous = prefs().sidebar_order;
+    press(443, 205); // The entire filtered card opens the plugin.
+    check_tool("卡片右上角");
+    assert_eq!(prefs().sidebar_order, previous);
+    press(36, 507);
+    press(146, 186);
+    preview();
+    // Three built-ins and 17 packages. Send just one move, then hold still
+    // until the opposite end of the list reaches the pointer.
+    let hold_edge = |start: i32, edge: i32, cancel: bool| {
+        let before_drag = prefs().sidebar_order;
+        let x = 285 * dpi / 96;
+        let start = start * dpi / 96;
+        let edge = edge * dpi / 96;
+        mouse(h, WM_MOUSEMOVE, x, start);
+        mouse(h, WM_LBUTTONDOWN, x, start);
+        unsafe {
+            assert_ne!(
+                PostMessageW(h, WM_MOUSEMOVE, 1, (x | (edge << 16)) as isize),
+                0
+            );
+        }
+        pause(if cancel { 480 } else { 1800 });
+        assert_eq!(prefs().sidebar_order, before_drag);
+        if cancel {
+            key(h, VK_ESCAPE);
+            pause(130);
+        }
+        #[cfg(feature = "visual-tests")]
+        if edge > start && !cancel {
+            key(h, VK_F10);
+            pause(180);
+        }
+        mouse(h, WM_LBUTTONUP, x, edge);
+        pause(320);
+    };
+    hold_edge(226, 528, true);
+    assert_eq!(prefs().sidebar_order, previous);
+    hold_edge(226, 528, false);
+    let saved = prefs().sidebar_order;
+    assert_eq!(saved.last().unwrap(), "capture", "{saved:?}");
+    hold_edge(502, 202, false);
+    assert_eq!(prefs().sidebar_order[0], "capture");
+    println!("20 active plugins: stationary edge drags reached the last and first positions");
     key(h, VK_ESCAPE);
     pause(160);
     println!("Four shortcuts, same-name plugin isolation and overflow search passed");
     press(36, 95);
-    assert_eq!(packages.plugin_history("unique-lines").unwrap(), releases);
+    assert_eq!(packages.plugin_history("test-echo").unwrap(), releases);
     println!(
         "Independent plugin discovery, run, update, full offline history on first install and removal passed"
     );
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
-    click(h, 165 * dpi / 96, 90 * dpi / 96);
+    press(36, 164);
+    click(h, 165 * dpi / 96, 190 * dpi / 96);
     let overlay = wait(SHOT);
     assert!(native::aligned(overlay, AREA));
     println!(
@@ -870,9 +1057,9 @@ fn exercise(theme_path: &std::path::Path) {
     assert_eq!(h, wait(MAIN));
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     println!("Protected selection refused, Esc restored launcher, clipboard sequence unchanged");
-    press(36, 534);
-    press(146, 87); // The settings pane remembers the last page (Privacy).
-    press(742, 126);
+    press(36, 507);
+    press(146, 146);
+    press(742, 186);
     key(h, VK_ESCAPE);
     pause(200);
     assert_eq!(std::fs::read_to_string(theme_path).unwrap(), "light");
@@ -1167,6 +1354,12 @@ fn edit_and_review() {
         key(h, VK_F10);
         pause(120);
     }
+    #[cfg(feature = "visual-tests")]
+    assert_ne!(
+        OBSERVED.fetch_and(!16384, Ordering::SeqCst) & 16384,
+        0,
+        "OCR preview must be generated by this run"
+    );
     type_text(h, "误触");
     key(h, VK_DELETE);
     click(h, 96, 384);
@@ -1196,6 +1389,21 @@ fn edit_and_review() {
         key(h, VK_DELETE);
     }
     pause(200);
+    // Dismiss the exit, reselect and close prompts. None may clear the edits.
+    key(h, VK_ESCAPE);
+    key(h, VK_ESCAPE);
+    click(h, 775, 615);
+    key(h, VK_ESCAPE);
+    click(h, 902, 62);
+    key(h, VK_ESCAPE);
+    click(h, 844, 62); // retry must not overwrite manual edits either
+    key(h, VK_ESCAPE);
+    pause(180);
+    assert_eq!(
+        OBSERVED.load(Ordering::SeqCst) & 0x3c00,
+        0x3c00,
+        "all OCR exits must protect edits"
+    );
     click(h, 871, 615);
     pause(1000);
     let text = TEXT.lock().unwrap();
@@ -1300,9 +1508,9 @@ fn edit_and_review() {
                 assert!(find("DeskTwill · 演示反馈", true).is_null());
                 click(panel, 194, 31);
                 pause(260);
-                click(panel, 330, 73);
+                click(panel, 310, 73);
                 pause(180);
-                click(panel, 330, 73);
+                click(panel, 310, 73);
                 pause(250);
                 click(panel, 381, 73); // disable for rest of session
                 pause(180);
@@ -1388,7 +1596,10 @@ fn edit_and_review() {
     pause(120);
     key(h, VK_ESCAPE);
     pause(150);
-    assert_eq!(OBSERVED.load(Ordering::SeqCst), 63 | 64 | 128 | 256 | 512);
+    assert_eq!(
+        OBSERVED.load(Ordering::SeqCst),
+        63 | 64 | 128 | 256 | 512 | 0x3c00
+    );
     println!(
         "Pause, resume, mute, unmute and disable confirmed. Repeated recording stopped with Escape and discarded after confirmation"
     );
@@ -1499,13 +1710,13 @@ fn gpui_synthetic_desktop() {
             .into_rgb8();
         // At (145,145) the fixture has a 6 px teal stripe, magnified to 24 px.
         // Inspect a row away from the reticle and check both sharp transitions.
-        for x in (1..72).chain(76..132) {
-            let expected = if (64..88).contains(&x) {
+        for x in (1..88).chain(92..150) {
+            let expected = if (80..104).contains(&x) {
                 [0x0a, 0x76, 0x6a]
             } else {
                 [0xff, 0xfc, 0xf2]
             };
-            assert_eq!(left_loupe.get_pixel(171 + x, 205).0, expected, "column {x}");
+            assert_eq!(left_loupe.get_pixel(167 + x, 205).0, expected, "column {x}");
         }
         let png = image::open(".local/previews/annotated.png")
             .unwrap()

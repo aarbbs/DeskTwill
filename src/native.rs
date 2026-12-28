@@ -23,6 +23,19 @@ pub fn init() {
     }
 }
 
+pub fn primary_workspace() -> Option<(Rect, u32)> {
+    let mut r = RECT::default();
+    unsafe {
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0) == 0 {
+            return None;
+        }
+        Some((
+            Rect::new(r.left, r.top, r.right, r.bottom),
+            GetDpiForSystem().max(96),
+        ))
+    }
+}
+
 // Use physical pixels in the primary work area, including taskbars docked
 // along the top or left. Leave the central fifth of the screen clear.
 fn test_corner(work: Rect, width: i32, height: i32) -> Result<Rect> {

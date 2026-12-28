@@ -10,15 +10,17 @@ pub enum Icon {
     History,
     Note,
     Pin,
+    Sidebar,
     Trash,
     Plus,
-    Mark,
     Roll,
     Film,
     Mic,
     Tune,
     Scan,
     Grip,
+    Up,
+    Down,
     Capture,
     Copy,
     Save,
@@ -27,6 +29,8 @@ pub enum Icon {
     Move,
     Keys,
     Shield,
+    Network,
+    Bell,
     Refresh,
     Select,
     Box,
@@ -57,6 +61,7 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
             "M5 3H19Q21 3 21 5V14L14 21H5Q3 21 3 19V5Q3 3 5 3ZM14 21V16Q14 14 16 14H21M7 8H16M7 12H11"
         }
         Icon::Pin => "M6 3H18L15 6V11L19 15H5L9 11V6ZM12 15V21",
+        Icon::Sidebar => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20",
         Icon::Trash => {
             "M3 6H21M9 6V3H15V6M6 6L7 20Q7 21 8 21H16Q17 21 17 20L18 6M10 10V17M14 10V17"
         }
@@ -66,6 +71,8 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         Icon::Pause => "M8 5V19M16 5V19",
         Icon::Volume => "M3 9H7L12 5V19L7 15H3ZM16 9Q19 12 16 15M19 6Q25 12 19 18",
         Icon::Muted => "M3 9H7L12 5V19L7 15H3ZM16 9L22 15M22 9L16 15",
+        Icon::Up => "M6 15l6-6 6 6",
+        Icon::Down => "M6 9l6 6 6-6",
         Icon::Grip => "M8 5h.9M15 5h.9M8 12h.9M15 12h.9M8 19h.9M15 19h.9",
         Icon::Roll => {
             "M4 8V5Q4 3 6 3H18Q20 3 20 5V8M20 16V19Q20 21 18 21H6Q4 21 4 19V16M12 7V17M8.5 10.5L12 7L15.5 10.5M8.5 13.5L12 17L15.5 13.5"
@@ -89,7 +96,6 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         Icon::Undo => "M9 4L3 10L9 16M4 10H14Q21 10 21 17V19",
         Icon::Redo => "M15 4L21 10L15 16M20 10H10Q3 10 3 17V19",
         Icon::Check => "M4 12L10 18L20 6",
-        Icon::Mark => "M3 9V4H8 M16 20H21V15 M4 20L6 13L16 4L20 8L11 18Z M6 18L10 14 M14 6L18 10",
         Icon::Capture => {
             "M3 8V5Q3 3 5 3H8 M16 3H19Q21 3 21 5V8 M21 16V19Q21 21 19 21H16 M8 21H5Q3 21 3 19V16 M12 8V16 M8 12H16"
         }
@@ -104,6 +110,10 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         }
         Icon::Keys => {
             "M4 5H20Q22 5 22 7V17Q22 19 20 19H4Q2 19 2 17V7Q2 5 4 5Z M6 9H6.5 M10 9H10.5 M14 9H14.5 M18 9H18.5 M8 14H16"
+        }
+        Icon::Bell => "M5 10a7 7 0 0 1 14 0v3l2 4H3l2-4ZM10 20a2.4 2.4 0 0 0 4 0",
+        Icon::Network => {
+            "M2 12A10 10 0 1 0 22 12A10 10 0 1 0 2 12M2 12H22M12 2C6 8 6 16 12 22C18 16 18 8 12 2Z"
         }
         Icon::Shield => "M12 2L20 5V11Q20 18 12 22Q4 18 4 11V5Z M12 8V13 M12 16V16.2",
         Icon::Refresh => "M4 10A8 8 0 1 1 5 17 M4 4V10H10",

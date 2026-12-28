@@ -39,6 +39,7 @@ fn surface(r: Rect, m: Mapping) -> Div {
 fn button(label: &'static str, glyph: Icon, style: Button) -> gpui::Stateful<Div> {
     div()
         .id(label)
+        .aria_label(label)
         .h(px(38.))
         .px(px(14.))
         .rounded(px(10.))
@@ -48,7 +49,7 @@ fn button(label: &'static str, glyph: Icon, style: Button) -> gpui::Stateful<Div
         .gap(px(7.))
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .button(style)
+        .keyboard_button(style, 1)
         .child(icon(glyph, 17., style.fg))
         .child(label)
 }
@@ -114,7 +115,7 @@ impl Overlay {
         );
         let back = match self.discard {
             Some(Exit::Close) => "丢弃并关闭",
-            Some(Exit::Back) => "确认丢弃",
+            Some(_) => "确认丢弃",
             None => "返回重录",
         };
         let hint = "空格播放或暂停  ·  ← → 跳转 5 秒";
@@ -123,6 +124,7 @@ impl Overlay {
             .size_full()
             .bg(rgb(p.base))
             .track_focus(&self.focus)
+            .tab_group()
             .font(ui_font())
             .text_size(px(14.))
             .line_height(px(21.))

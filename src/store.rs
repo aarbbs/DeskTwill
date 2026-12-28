@@ -12,8 +12,94 @@ use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 pub const MAX_PIXELS: u64 = 16_000_000;
 pub const MAX_TEXT: usize = 1024 * 1024;
-pub const HISTORY_LIMIT: i64 = 100;
-const HISTORY_BYTES: i64 = 128 * 1024 * 1024;
+pub const HISTORY_LIMIT: i64 = 500;
+mod history;
+pub use history::{Impact, MAX_HISTORY, MIB, Usage};
+
+#[derive(Default)]
+pub struct SearchCache {
+    // Clip ids are immutable and never reused. Each cache belongs to a single
+    // history view. Never retain a plaintext search index on disk.
+    values: std::collections::HashMap<i64, String>,
+    bytes: usize,
+}
+impl SearchCache {
+    fn remember(&mut self, id: i64, value: String) {
+        if self.bytes + value.len() <= 12 * 1024 * 1024 {
+            self.bytes += value.len();
+            self.values.insert(id, value);
+        }
+    }
+}
+// One reader owns the SQLite snapshot. Distribute only bounded batches of
+// encrypted bytes to a short-lived pool, then merge in exact recency order.
+enum Pending {
+    Matched(bool),
+    Encrypted(Vec<u8>),
+}
+fn flush_batch(
+    batch: &mut Vec<(EntryKey, Pending)>,
+    cache: &mut SearchCache,
+    needle: &str,
+    pool: &mut Option<rayon::ThreadPool>,
+    keys: &mut Vec<EntryKey>,
+) -> Result<()> {
+    use rayon::prelude::*;
+    let pending: Vec<_> = batch
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Pending::Encrypted(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let mut decoded = if pending.len() >= 12 {
+        if pool.is_none() {
+            let threads = std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .min(4);
+            *pool = Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()?,
+            );
+        }
+        pool.as_ref().unwrap().install(|| {
+            pending
+                .par_iter()
+                .map(|bytes| normalize(bytes))
+                .collect::<Result<Vec<_>>>()
+        })?
+    } else {
+        pending
+            .into_iter()
+            .map(normalize)
+            .collect::<Result<Vec<_>>>()?
+    }
+    .into_iter();
+    for (key, item) in batch.drain(..) {
+        let hit = match item {
+            Pending::Matched(hit) => hit,
+            Pending::Encrypted(_) => {
+                let value = decoded.next().unwrap();
+                let hit = value.contains(needle);
+                cache.remember(key.id, value);
+                hit
+            }
+        };
+        if hit {
+            keys.push(key);
+        }
+    }
+    Ok(())
+}
+fn normalize(encrypted: &[u8]) -> Result<String> {
+    let text = protect(encrypted, false)?;
+    Ok(std::str::from_utf8(&text)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase())
+}
 const THUMB: u32 = 88;
 
 pub fn profile_dir(root: &Path) -> PathBuf {
@@ -95,7 +181,7 @@ pub struct Entry {
     pub thumbnail: Option<Bitmap>,
 }
 
-pub struct Store(Connection);
+pub struct Store(Connection, std::cell::OnceCell<Vec<u8>>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginRelease {
@@ -123,7 +209,7 @@ impl Store {
         std::fs::create_dir_all(dir)?;
         let mut db = Connection::open(database_path(dir))?;
         db.busy_timeout(Duration::from_millis(500))?;
-        db.execute_batch("PRAGMA secure_delete = ON;")?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? {
             0 => tx.execute_batch(
@@ -159,8 +245,18 @@ impl Store {
         if !tx.column_exists(None, "clips", "recency")? {
             tx.execute_batch("ALTER TABLE clips ADD COLUMN recency INTEGER NOT NULL DEFAULT 0;")?;
         }
+        // Include image dimensions in the ordered index so search never reads
+        // image blobs. Upgrade the index once on profiles created before this change.
+        if tx.query_row(
+            "SELECT count(*) FROM pragma_index_info('recent_clips')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? == 2
+        {
+            tx.execute_batch("DROP INDEX recent_clips")?;
+        }
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS recent_clips ON clips(recency DESC, id DESC);
+            "CREATE INDEX IF NOT EXISTS recent_clips ON clips(recency DESC, id DESC, width, height);
              CREATE TABLE IF NOT EXISTS plugin_packages (
                  id TEXT PRIMARY KEY, version TEXT NOT NULL, manifest TEXT NOT NULL,
                  module BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
@@ -182,8 +278,9 @@ impl Store {
                  ALTER TABLE plugin_releases ADD COLUMN sequence INTEGER;",
             )?;
         }
+        history::initialize(&tx)?;
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self(db, Default::default()))
     }
 
     pub fn option(&self, name: &str) -> Result<Option<String>> {
@@ -204,7 +301,7 @@ impl Store {
     }
 
     pub fn limit(&self) -> Result<i64> {
-        Self::read_limit(&self.0)
+        Self::read_limit(&self.0, false)
     }
 
     // Keep code out of the startup query. No per-plugin paths or file extraction.
@@ -362,56 +459,12 @@ impl Store {
         Ok(())
     }
 
-    fn read_limit(conn: &Connection) -> Result<i64> {
-        let v: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_options WHERE name='history_limit'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(v.and_then(|raw| raw.parse().ok())
-            .filter(|n| matches!(n, 25 | 50 | 100))
-            .unwrap_or(HISTORY_LIMIT))
-    }
-
-    pub fn excess(&self, limit: i64) -> Result<i64> {
-        Self::count_excess(&self.0, limit)
-    }
-
-    fn count_excess(conn: &Connection, limit: i64) -> Result<i64> {
-        Ok(
-            conn.query_row("SELECT max(0, count(*) - ?1) FROM clips", [limit], |row| {
-                row.get(0)
-            })?,
-        )
-    }
-
-    // The clipboard listener writes through a separate connection. Count and
-    // trim under the same write lock, and never delete more than was shown.
-    pub fn set_limit(&mut self, limit: i64, approved: i64) -> Result<LimitChange> {
-        ensure!(matches!(limit, 25 | 50 | 100));
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let remove = Self::count_excess(&tx, limit)?;
-        if remove > approved {
-            return Ok(LimitChange::NeedsConfirmation(remove));
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO app_options(name,value) VALUES('history_limit',?1)",
-            [limit.to_string()],
-        )?;
-        if remove > 0 {
-            // The byte budget is enforced on insert. A preference change
-            // should remove exactly the excess oldest records, if any.
-            tx.execute(
-                "DELETE FROM clips WHERE id IN (SELECT id FROM clips ORDER BY recency, id LIMIT ?1)",
-                [remove],
-            )?;
-        }
-        tx.commit()?;
-        Ok(LimitChange::Applied(remove))
+    fn read_limit(conn: &Connection, image: bool) -> Result<i64> {
+        Ok(conn.query_row(
+            "SELECT max_entries FROM clip_capacity WHERE image=?1",
+            [image],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn recording(&self) -> Result<Option<i64>> {
@@ -494,8 +547,7 @@ impl Store {
                 (data, preview.into_raw(), w, h)
             }
         };
-        let payload = protect(&data, true)?;
-        let preview = protect(&preview, true)?;
+        let tag = self.tag(&data)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -506,54 +558,50 @@ impl Store {
         )? {
             return Ok(false);
         }
-        // DPAPI ciphertext is randomized. Narrow the bounded scan by dimensions
-        // and encrypted size, then compare complete contents, never previews.
-        let mut existing = None;
-        {
-            let mut candidates = tx.prepare_cached(
-                "SELECT id,payload FROM clips WHERE width=?1 AND height=?2 AND length(payload)=?3
-                 ORDER BY recency DESC, id DESC",
-            )?;
-            let mut rows = candidates.query(params![w, h, payload.len() as i64])?;
+        let existing = {
+            let mut candidates=tx.prepare_cached(
+                "SELECT id,payload FROM clips WHERE (tag=?1 OR tag IS NULL) AND width=?2 AND height=?3 ORDER BY recency DESC,id DESC")?;
+            let mut rows = candidates.query(params![tag, w, h])?;
+            let mut found = None;
             while let Some(row) = rows.next()? {
                 if protect(row.get_ref(1)?.as_blob()?, false).is_ok_and(|old| old == data) {
-                    existing = Some(row.get::<_, i64>(0)?);
+                    found = Some(row.get::<_, i64>(0)?);
                     break;
                 }
             }
-        }
+            found
+        };
         let changed = if let Some(id) = existing {
             Self::promote(&tx, id)?
         } else {
+            let payload = protect(&data, true)?;
+            let preview = protect(&preview, true)?;
             tx.execute(
-                "INSERT INTO clips(payload,preview,width,height,recency)
-                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(recency),0)+1 FROM clips))",
-                params![payload, preview, w, h],
+                "INSERT INTO clips(payload,preview,width,height,recency,tag)
+                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(recency),0)+1 FROM clips),?5)",
+                params![payload, preview, w, h, tag],
             )?;
-            Self::trim(&tx, Self::read_limit(&tx)?)?;
+            Self::trim(&tx, w > 0, Self::read_limit(&tx, w > 0)?)?;
             true
         };
         tx.commit()?;
         Ok(changed)
     }
 
-    fn trim(tx: &Connection, limit: i64) -> Result<()> {
-        tx.execute(
-            "DELETE FROM clips WHERE id IN (
-                SELECT id FROM (
-                    SELECT id, row_number() OVER recent AS position,
-                        sum(length(payload)+length(preview)) OVER recent AS bytes
-                    FROM clips WINDOW recent AS (ORDER BY recency DESC, id DESC)
-                ) WHERE position>?1 OR bytes>?2
-             )",
-            params![limit, HISTORY_BYTES],
-        )?;
-        Ok(())
-    }
-
     // Keep only ordered keys. Unfiltered notes can use the covering recent_notes
     // index without reading, decrypting or retaining a single note body.
+    #[cfg(test)]
     pub fn index(&self, filter: Filter, query: &str) -> Result<Vec<EntryKey>> {
+        self.search(filter, query, &mut SearchCache::default(), || false, |_| {})
+    }
+    pub fn search(
+        &self,
+        filter: Filter,
+        query: &str,
+        cache: &mut SearchCache,
+        cancelled: impl Fn() -> bool,
+        mut partial: impl FnMut(&[EntryKey]),
+    ) -> Result<Vec<EntryKey>> {
         let needle = query.trim().to_lowercase();
         let searching = !needle.is_empty();
         let sql = if filter == Filter::Notes {
@@ -567,40 +615,56 @@ impl Store {
                 Filter::Text => "WHERE width=0",
                 _ => "",
             };
-            let columns = if searching {
-                ",CASE WHEN width=0 THEN payload END,width,height"
-            } else {
-                ""
-            };
+            let columns = if searching { ",NULL,width,height" } else { "" };
             format!("SELECT id,0{columns} FROM clips {condition} ORDER BY recency DESC, id DESC")
         };
         let mut statement = self.0.prepare_cached(&sql)?;
         let mut rows = statement.query([])?;
         let mut keys = Vec::new();
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut pool = None;
+        let mut sent = false;
         while let Some(row) = rows.next()? {
-            if searching {
-                // Never create a plaintext search index or decode image payloads.
-                let width: u32 = row.get(3)?;
-                let matched = if width == 0 {
-                    let text = protect(row.get_ref(2)?.as_blob()?, false)?;
-                    std::str::from_utf8(&text)?
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase()
-                        .contains(&needle)
-                } else {
-                    format!("图片  {width} × {}", row.get::<_, u32>(4)?).contains(&needle)
-                };
-                if !matched {
-                    continue;
-                }
+            if cancelled() {
+                return Ok(Vec::new());
             }
-            keys.push(EntryKey {
+            let key = EntryKey {
                 id: row.get(0)?,
                 pinned: row.get(1)?,
-            });
+            };
+            if !searching {
+                keys.push(key);
+                continue;
+            }
+            let width: u32 = row.get(3)?;
+            let item = if width != 0 {
+                Pending::Matched(
+                    format!("图片  {width} × {}", row.get::<_, u32>(4)?).contains(&needle),
+                )
+            } else if filter == Filter::Notes {
+                Pending::Matched(normalize(row.get_ref(2)?.as_blob()?)?.contains(&needle))
+            } else if let Some(value) = cache.values.get(&key.id) {
+                Pending::Matched(value.contains(&needle))
+            } else {
+                let data: Vec<u8> = self
+                    .0
+                    .prepare_cached("SELECT payload FROM clips WHERE id=?1")?
+                    .query_row([key.id], |r| r.get(0))?;
+                bytes += data.len();
+                Pending::Encrypted(data)
+            };
+            batch.push((key, item));
+            if batch.len() >= 64 || bytes >= 1024 * 1024 {
+                flush_batch(&mut batch, cache, &needle, &mut pool, &mut keys)?;
+                bytes = 0;
+                if !sent && !keys.is_empty() {
+                    partial(&keys);
+                    sent = true;
+                }
+            }
         }
+        flush_batch(&mut batch, cache, &needle, &mut pool, &mut keys)?;
         Ok(keys)
     }
 
@@ -653,7 +717,7 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.busy_timeout(Duration::from_millis(500))?;
-        Ok(Self(db))
+        Ok(Self(db, Default::default()))
     }
 
     pub fn load_clip(dir: &Path, id: i64) -> Result<Clip> {
@@ -923,7 +987,7 @@ mod tests {
             db.record(g, Clip::Text(format!("记录 {i}")))?;
         }
         let ids = db.index(Filter::All, "")?;
-        db.0.execute_batch("DROP INDEX recent_clips; ALTER TABLE clips DROP COLUMN recency;")?;
+        db.0.execute_batch("DROP INDEX recent_clips; DROP INDEX clip_by_type; ALTER TABLE clips DROP COLUMN recency;")?;
         drop(db);
         let mut db = Store::open(dir.path())?;
         assert_eq!(db.index(Filter::All, "")?[0].id, ids[0].id);
@@ -985,7 +1049,10 @@ mod tests {
         let items = db.index(Filter::Text, "")?;
         assert_eq!(items.len(), HISTORY_LIMIT as usize);
         assert_eq!(db.index(Filter::All, "第")?.len(), items.len());
-        assert_eq!(db.preview(Filter::Text, items[0].id)?.title, "第 100 条");
+        assert_eq!(
+            db.preview(Filter::Text, items[0].id)?.title,
+            format!("第 {HISTORY_LIMIT} 条")
+        );
         assert_eq!(
             db.preview(Filter::All, items.last().unwrap().id)?.title,
             "第 1 条"
@@ -1027,3 +1094,5 @@ mod tests {
         Ok(())
     }
 }
+#[cfg(test)]
+pub(crate) mod lab;

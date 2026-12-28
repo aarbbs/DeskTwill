@@ -50,6 +50,14 @@ pub(super) fn render_bitmap(b: Bitmap) -> Arc<RenderImage> {
 
 const ACCENT: u32 = 0x83edd2;
 const RED: u32 = 0xff856e;
+
+gpui::actions!(capture, [ToggleColorFormat]);
+
+pub(super) fn loupe_binding() -> gpui::KeyBinding {
+    // GPUI dispatches a standalone modifier on release, excluding Shift+Arrow etc.
+    gpui::KeyBinding::new("shift", ToggleColorFormat, Some("Loupe"))
+}
+
 struct Preview {
     rect: Rect,
     image: Arc<RenderImage>,
@@ -84,6 +92,7 @@ pub(super) struct Overlay {
     language: crate::ocr::Language,
     prefs: super::options::CaptureOptions,
     ocr_tag: String,
+    ocr_baseline: String,
     original: Option<Arc<RenderImage>>,
     copied: bool,
     #[cfg(all(test, feature = "visual-tests"))]
@@ -120,7 +129,7 @@ impl Overlay {
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
             view.update(cx, |overlay: &mut Overlay, cx| {
-                if matches!(overlay.product, Some(Product::Video(_))) && !overlay.closing {
+                if overlay.product.is_some() && !overlay.closing {
                     overlay.leave(Exit::Close, w, cx);
                     return false;
                 }
@@ -185,6 +194,7 @@ impl Overlay {
             handle_offset: None,
             studio: Default::default(),
             discard: None,
+            ocr_baseline: String::new(),
             recording: crate::demo::Options {
                 pointer: prefs.pointer,
                 ..Default::default()
@@ -718,7 +728,9 @@ impl Render for Overlay {
                 Mode::Video => "受限窗口不会录入，移出后自动恢复",
                 _ => "请避开受保护区域后重试",
             }));
-        if let Some(guide) = guide {
+        let mut notice_bounds = None;
+        if let Some((guide, bounds)) = guide {
+            notice_bounds = Some(bounds);
             root = root.child(guide);
         } else if warning.is_some() || ((!committed || saved) && !dragging) {
             let screen = scene.monitor(anchor);
@@ -737,8 +749,10 @@ impl Render for Overlay {
                     Mode::Scroll => "框选滚动内容，请避开固定标题和侧栏",
                     Mode::Ocr => "框选文字，在本机提取中文或英文",
                 });
+            let x = center - width / 2.;
+            notice_bounds = Some(gpui::Bounds::new(gpui::point(x, y), gpui::size(width, 40.)));
             root = root.child(
-                at(center - width / 2., y, width, 40.)
+                at(x, y, width, 40.)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -764,8 +778,15 @@ impl Render for Overlay {
         if !dragging {
             root = root.child(self.mode_strip(m, cx));
         }
-        if self.mode == Mode::Shot && !self.closing && !self.busy {
-            root = root.child(self.loupe_panel(m, &bar));
+        if self.mode == Mode::Shot && !self.closing && !self.busy && self.editor.writing().is_none()
+        {
+            root = root
+                .key_context("Loupe")
+                .on_action(cx.listener(|this, _: &ToggleColorFormat, _, cx| {
+                    this.loupe.toggle();
+                    cx.notify();
+                }))
+                .child(self.loupe_panel(m, &bar, notice_bounds));
         }
         root
     }

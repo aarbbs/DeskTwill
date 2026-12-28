@@ -2,23 +2,29 @@
 use crate::annotation::text::Buffer;
 use gpui::{App, Bounds, Context, Pixels, Point, Task, Window, fill, point, px, rgb, size};
 use std::time::Duration;
-use windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCaretBlinkTime, SPI_GETCARETWIDTH, SystemParametersInfoW,
+};
 
-// IME candidates follow the full line. Center the stroke *before* snapping its
-// left edge so an odd number of device pixels doesn't pull it into a glyph.
+pub(super) fn system_width() -> u32 {
+    let mut width = 1u32;
+    unsafe {
+        SystemParametersInfoW(SPI_GETCARETWIDTH, 0, (&raw mut width).cast(), 0);
+    }
+    width.max(1)
+}
+
+// The Windows preference is in device pixels. Keep the IME anchor a full line.
 pub(super) fn anchor(
     w: &Window,
     position: Point<Pixels>,
     viewport: Bounds<Pixels>,
     line_height: Pixels,
 ) -> Bounds<Pixels> {
-    let scale = w.scale_factor();
-    let width = px((2. * scale).round().max(1.) / scale);
+    let width = px(system_width() as f32 / w.scale_factor());
     let left = w.pixel_snap(viewport.left());
     let right = w.pixel_snap(viewport.right()) - width;
-    let x = w
-        .pixel_snap(position.x - width / 2.)
-        .clamp(left, right.max(left));
+    let x = w.pixel_snap(position.x).clamp(left, right.max(left));
     Bounds::new(
         point(x, w.pixel_snap(position.y)),
         size(width, w.pixel_snap(line_height)),
@@ -26,14 +32,17 @@ pub(super) fn anchor(
 }
 
 pub(super) fn stem(w: &Window, line: Bounds<Pixels>, font_size: Pixels) -> Bounds<Pixels> {
-    // Extend a little beyond the glyphs while keeping adjacent lines distinct.
-    let height = w.pixel_snap(font_size + px(5.)).min(line.size.height);
+    let text = w.text_system();
+    let id = text.resolve_font(&super::ui_font());
+    let height = w
+        .pixel_snap(text.ascent(id, font_size) + text.descent(id, font_size).abs())
+        .min(line.size.height);
     let y = w.pixel_snap(line.top() + (line.size.height - height) / 2.);
     Bounds::new(point(line.left(), y), size(line.size.width, height))
 }
 
 pub(super) fn paint(w: &mut Window, stem: Bounds<Pixels>, color: u32) {
-    w.paint_quad(fill(stem, rgb(color)).corner_radii(stem.size.width / 2.));
+    w.paint_quad(fill(stem, rgb(color)));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

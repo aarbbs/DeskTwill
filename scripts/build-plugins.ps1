@@ -64,12 +64,17 @@ Push-Location -LiteralPath $root
 try {
     $env:RUSTUP_HOME = Join-Path $cache 'rustup'
     New-Item -ItemType Directory -Force -Path $out, $cache, $history | Out-Null
-    & rustup target add wasm32-unknown-unknown
-    if ($LASTEXITCODE) { throw 'Failed to install the Rust WebAssembly target' }
-    $entries = @(foreach ($src in (Get-ChildItem -LiteralPath (Join-Path $market 'src') -Directory | Sort-Object Name)) {
+    $sources = Join-Path $market 'src'
+    New-Item -ItemType Directory -Force -Path $sources | Out-Null
+    $plugins = @(Get-ChildItem -LiteralPath $sources -Directory | Sort-Object Name)
+    if ($plugins.Count) {
+        & rustup target add wasm32-unknown-unknown
+        if ($LASTEXITCODE) { throw 'Failed to install the Rust WebAssembly target' }
+    }
+    $entries = @(foreach ($src in $plugins) {
         $meta = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $src.FullName 'plugin.json') | ConvertFrom-Json
         if ($meta.id -cne $src.Name -or $meta.id -cnotmatch '^[a-z][a-z0-9-]{0,47}$' -or
-            $meta.id -in @('notes','clipboard','text-count') -or $meta.api -ne 1 -or
+            $meta.id -in @('capture','notes','clipboard') -or $meta.api -ne 2 -or
             $meta.version -cnotmatch $versionPattern -or
             !$meta.name -or !$meta.description -or [string]::IsNullOrWhiteSpace($meta.changes) -or $meta.changes -match '\p{Cc}' -or
             $meta.name.Length -gt 24 -or $meta.description.Length -gt 80 -or $meta.changes.Length -gt 80) {

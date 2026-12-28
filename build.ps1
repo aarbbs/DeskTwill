@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
+param([switch]$Benchmark, [switch]$SeedPreview, [switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
@@ -60,6 +60,13 @@ try {
     if (-not (Test-Path -LiteralPath "$env:RUSTUP_HOME\toolchains\$toolchain\bin\cargo.exe")) {
         Invoke-DeskTwillBuildTool rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','rustfmt,clippy','--no-self-update')
     }
+    if ($Benchmark -or $SeedPreview) {
+        if ($suite -or $Foreground -or $TestDesktop -or $CheckMarket -or ($Benchmark -and $SeedPreview)) { throw 'Run the performance and preview jobs separately' }
+        $case = if ($Benchmark) { 'performance_baseline' } else { 'seed_preview' }
+        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"ui::launcher::packages::lab::$case",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
+        if (-not ($result -match '^test result: ok\. 1 passed;')) { throw "Expected one completed $case" }
+        return
+    }
     # Explicit live check. No desktop, fixture, release API or user profile.
     if ($CheckMarket) {
         if ($suite -or $Foreground -or $TestDesktop) { throw 'Run -CheckMarket separately after publishing' }
@@ -73,7 +80,7 @@ try {
         if ($Previews) { $features = @('--features','visual-tests') }
         Write-Output "Running extended tests on $TestDesktop (non-input desktop)"
         Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features +
-            @('--','--ignored','--nocapture','--test-threads=1','--skip',$surfaceTest,'--skip',$marketTest))
+            @('--','--ignored','--nocapture','--test-threads=1','--skip',$surfaceTest,'--skip',$marketTest,'--skip','ui::launcher::packages::lab::')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
         return
     }
     Invoke-DeskTwillBuildTool rustc @('-Vv')
@@ -91,6 +98,7 @@ try {
             Invoke-DeskTwillBuildTool cargo @('clippy','--release','--locked','--all-targets','--features','visual-tests','--','-D','warnings')
         }
         [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
+        Get-Content -LiteralPath (Join-Path $cache 'extended-tests.log') | Select-String -CaseSensitive 'test result:|SKIPPED' | ForEach-Object { $_.Line }
     }
     if ($Foreground -or $extended) {
         # Only the original caller can run this exact test. No GUI automation,

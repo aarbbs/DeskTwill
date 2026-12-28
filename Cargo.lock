@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "desktwill"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1062,6 +1062,7 @@ dependencies = [
  "icu_segmenter",
  "image",
  "raw-window-handle",
+ "rayon",
  "rusqlite",
  "semver",
  "serde",
@@ -1069,6 +1070,7 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "unicode-segmentation",
+ "url",
  "wasmi",
  "windows 0.62.2",
  "windows-sys 0.61.2",

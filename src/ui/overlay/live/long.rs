@@ -211,6 +211,22 @@ impl Scroll {
     }
 }
 
+pub(super) enum Notice {
+    Limit,
+    Cancelled,
+    Failed(super::Action, String),
+}
+
+impl Notice {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Limit => "已达上限，可复制或保存",
+            Self::Cancelled => "已取消保存，可重新选择",
+            Self::Failed(_, message) => message,
+        }
+    }
+}
+
 /// Keep the stitched pixels in the control panel until an explicit copy or save
 /// succeeds. A size limit alone must never overwrite the clipboard.
 pub(super) async fn publish(
@@ -221,13 +237,13 @@ pub(super) async fn publish(
     limit: bool,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Option<&'static str> {
-    let mut notice = limit.then(|| "已达上限，可复制或保存".to_string());
+    let mut notice = limit.then_some(Notice::Limit);
     loop {
         if let Some(message) = notice.take() {
             panel
                 .update(cx, |p, _, cx| {
                     p.signal.set(STOP);
-                    p.progress = format!("已停止 · {} px", image.height);
+                    p.progress = format!("{} px", image.height);
                     p.retry = Some(message);
                     cx.notify();
                 })
@@ -241,8 +257,8 @@ pub(super) async fn publish(
         notice = Some(
             match (services.publish)(owner, action, std::borrow::Cow::Borrowed(&image)) {
                 Ok(Some(status)) => return Some(status),
-                Ok(None) => "已取消保存，可重新选择".into(),
-                Err(e) => e.to_string(),
+                Ok(None) => Notice::Cancelled,
+                Err(e) => Notice::Failed(action, e.to_string()),
             },
         );
     }

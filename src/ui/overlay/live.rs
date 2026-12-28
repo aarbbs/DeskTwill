@@ -51,7 +51,7 @@ struct Panel {
     video: bool,
     scroll: Option<Arc<long::Scroll>>,
     actions: async_channel::Sender<Action>,
-    retry: Option<String>,
+    retry: Option<long::Notice>,
     guide: &'static str,
     growth: u32,
     signal: Arc<Controls>,
@@ -97,6 +97,44 @@ impl Panel {
         cx.notify();
     }
 }
+fn status_lines(
+    progress: &str,
+    health: capture::Status,
+    mic: &'static str,
+) -> (String, &'static str) {
+    let frame = match health {
+        capture::Status::Clear => return (progress.to_owned(), mic),
+        capture::Status::Partial => "部分受限",
+        capture::Status::Protected => "画面受限",
+        capture::Status::Moving => "边界变化",
+        capture::Status::Layout => "范围重试",
+        capture::Status::Transfer => "取帧重试",
+    };
+    (progress.replacen("录制中", frame, 1), mic)
+}
+
+#[test]
+fn restricted_frames_do_not_mask_recording() {
+    let (frame, audio) = status_lines("录制中   00:07", capture::Status::Protected, "正在录音");
+    assert_eq!(audio, "正在录音");
+    assert!(frame.contains("受限") && frame.contains("00:07"));
+    for mic in ["麦克风已静音", "麦克风已关闭", "正在录音", "设备已断开"] {
+        for status in [
+            capture::Status::Clear,
+            capture::Status::Partial,
+            capture::Status::Protected,
+            capture::Status::Moving,
+            capture::Status::Layout,
+            capture::Status::Transfer,
+        ] {
+            let (s, m) = status_lines("录制中   01:09", status, mic);
+            assert_eq!(m, mic);
+            assert_eq!(s.contains("录制中"), status == capture::Status::Clear);
+            assert!(s.ends_with("01:09"));
+        }
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
@@ -123,7 +161,7 @@ impl Render for Panel {
                 .justify_center()
                 .rounded(px(7.))
                 .text_size(px(14.))
-                .button(style)
+                .keyboard_button(style, 1)
                 .when(finish, |s| {
                     s.gap(px(5.))
                         .child(icon(Icon::Copy, 16., style.fg))
@@ -162,6 +200,39 @@ impl Render for Panel {
         if age < 1. {
             w.request_animation_frame()
         }
+        let message = self.signal.label();
+        let label = if !self.mic || off {
+            "麦克风已关闭"
+        } else if paused {
+            "暂停中 · 麦克风已释放"
+        } else if enabled {
+            if message.is_empty() {
+                "麦克风连接中"
+            } else {
+                message
+            }
+        } else if message.is_empty() {
+            "麦克风已静音"
+        } else {
+            message
+        };
+
+        let (progress, audio) = status_lines(&self.progress, self.health, label);
+        let pad_error = self.focus_denied && !self.signal.key_off.load(Ordering::SeqCst);
+        let fault = if pad_error {
+            "请点按键台"
+        } else {
+            "浮层不可用"
+        };
+        let progress = if self.video
+            && !paused
+            && self.health == capture::Status::Clear
+            && (pad_error || self.fault)
+        {
+            progress.replacen("录制中", fault, 1)
+        } else {
+            progress
+        };
         let mut view = div()
             .opacity(0.6 + 0.4 * age)
             .size_full()
@@ -174,11 +245,16 @@ impl Render for Panel {
             .flex_col()
             .px(px(12.))
             .track_focus(&self.focus)
+            .tab_group()
             .on_key_down(cx.listener(
-                |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                |this, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
+                    "tab" if e.keystroke.modifiers.shift => w.focus_prev(cx),
+                    "tab" => w.focus_next(cx),
                     "escape" if this.video => this.stop_video(cx),
                     "escape" => this.finish_scroll(Action::Cancel, cx),
-                    "enter" if !this.video && !e.is_held => this.finish_scroll(Action::Copy, cx),
+                    "enter" if this.focus.is_focused(w) && !this.video && !e.is_held => {
+                        this.finish_scroll(Action::Copy, cx)
+                    }
                     _ => {}
                 },
             ))
@@ -196,21 +272,28 @@ impl Render for Panel {
                             .items_center()
                             .gap(px(8.))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(div().size(px(9.)).rounded_full().bg(rgb(if paused {
-                                p.warning
-                            } else if self.video {
-                                p.error
-                            } else {
-                                p.success
-                            })))
-                            .child(self.progress.clone()),
+                            .child(div().size(px(9.)).rounded_full().bg(rgb(
+                                if paused || self.retry.is_some() {
+                                    p.warning
+                                } else if self.video {
+                                    p.error
+                                } else {
+                                    p.success
+                                },
+                            )))
+                            .child(progress),
                     )
                     .when(self.video, |v| {
                         v.child(
                             div()
                                 .id("pause")
+                                .aria_label(if paused {
+                                    "继续录制"
+                                } else {
+                                    "暂停录制"
+                                })
                                 .text_size(px(14.))
-                                .button(if running { p.secondary } else { p.disabled })
+                                .keyboard_button(if running { p.secondary } else { p.disabled }, 1)
                                 .rounded(px(8.))
                                 .px(px(10.))
                                 .py(px(6.))
@@ -253,13 +336,14 @@ impl Render for Panel {
                             s.child(
                                 div()
                                     .id("demo")
+                                    .aria_label("按键台")
                                     .px(px(10.))
                                     .h(px(32.))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .rounded(px(9.))
-                                    .button(style)
+                                    .keyboard_button(style, 1)
                                     .child(icon(Icon::Keys, 17., style.fg))
                                     .child(if active { "示键中" } else { "按键台" })
                                     .on_click(cx.listener(|this, _, w, cx| {
@@ -277,7 +361,14 @@ impl Render for Panel {
                     .child(if self.video {
                         action("停止", None)
                     } else {
-                        action("复制", Some(Action::Copy))
+                        action(
+                            if matches!(self.retry, Some(long::Notice::Failed(Action::Copy, _))) {
+                                "重新复制"
+                            } else {
+                                "复制"
+                            },
+                            Some(Action::Copy),
+                        )
                     })
                     .when(self.video, |s| {
                         s.child(
@@ -290,7 +381,7 @@ impl Render for Panel {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .button(if running { p.dismiss } else { p.disabled })
+                                .keyboard_button(if running { p.dismiss } else { p.disabled }, 1)
                                 .tooltip(|_, cx| cx.new(|_| Tip("停止录制并预览")).into())
                                 .child(icon(Icon::Close, 17., p.dismiss.fg))
                                 .on_click(cx.listener(|this, _, _, cx| this.stop_video(cx))),
@@ -298,26 +389,11 @@ impl Render for Panel {
                     }),
             );
         if self.video {
-            let message = self.signal.label();
-            let label = if !self.mic || off {
-                "麦克风已关闭"
-            } else if paused {
-                "暂停中 · 麦克风已释放"
-            } else if enabled {
-                if message.is_empty() {
-                    "麦克风连接中"
-                } else {
-                    message
-                }
-            } else if message.is_empty() {
-                "麦克风已静音"
-            } else {
-                message
-            };
             let button = |label: &'static str, style| {
                 div()
                     .id(label)
-                    .button(style)
+                    .aria_label(label)
+                    .keyboard_button(style, 1)
                     .rounded(px(6.))
                     .px(px(8.))
                     .py(px(4.))
@@ -333,6 +409,7 @@ impl Render for Panel {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .gap(px(5.))
                             .items_center()
@@ -351,37 +428,40 @@ impl Render for Panel {
                             } else {
                                 p.muted
                             }))
-                            .child(if self.health != capture::Status::Clear {
-                                self.health.label()
-                            } else if self.focus_denied
-                                && !self.signal.key_off.load(Ordering::SeqCst)
-                            {
-                                "请再点按键台获取焦点"
-                            } else if self.fault {
-                                "浮层不可用"
-                            } else {
-                                label
-                            }),
+                            .child(
+                                div()
+                                    .id("mic-state")
+                                    .min_w_0()
+                                    .truncate()
+                                    .aria_label(audio)
+                                    .tooltip(move |_, cx| cx.new(|_| Tip(audio)).into())
+                                    .child(audio),
+                            ),
                     )
                     .when(
                         running && self.keys && !self.signal.key_off.load(Ordering::SeqCst),
                         |s| {
-                            s.child(button("关示键", p.quiet).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.signal.key_off.store(true, Ordering::SeqCst);
-                                    #[cfg(test)]
-                                    super::super::smoke::observed(32);
-                                    this.signal.pad.clear();
-                                    this.hud.clear();
-                                    cx.notify();
-                                },
-                            )))
+                            s.child(
+                                button("停止示键", p.quiet)
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| Tip("停止本段按键演示，录制中不能重新开启"))
+                                            .into()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.signal.key_off.store(true, Ordering::SeqCst);
+                                        #[cfg(test)]
+                                        super::super::smoke::observed(32);
+                                        this.signal.pad.clear();
+                                        this.hud.clear();
+                                        cx.notify();
+                                    })),
+                            )
                         },
                     )
                     .when(running && self.mic && !off, |s| {
                         s.when(!paused, |s| {
                             s.child(
-                                button(if enabled { "静音" } else { "开启" }, p.quiet).on_click(
+                                button(if enabled { "静音" } else { "恢复" }, p.quiet).on_click(
                                     cx.listener(|this, _, _w, cx| {
                                         let _was_live =
                                             this.signal.unmuted.fetch_xor(true, Ordering::SeqCst);
@@ -405,27 +485,36 @@ impl Render for Panel {
                             )
                         })
                         .child(
-                            button("停用", p.dismiss).on_click(cx.listener(|this, _, _, cx| {
-                                this.signal.disabled.store(true, Ordering::SeqCst);
-                                #[cfg(test)]
-                                super::super::smoke::observed(16);
-                                cx.notify();
-                            })),
+                            button("本段停麦", p.dismiss)
+                                .aria_description("本段不能重新开启，之前的声音会保留")
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| Tip("本段不能重新开启，之前的声音会保留")).into()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.signal.disabled.store(true, Ordering::SeqCst);
+                                    #[cfg(test)]
+                                    super::super::smoke::observed(16);
+                                    cx.notify();
+                                })),
                         )
                     }),
             );
         }
         if let Some(scroll) = &self.scroll {
             let automatic = scroll.automatic() && running;
-            let guide = self.retry.as_deref().unwrap_or(if !running {
-                "正在处理长图"
-            } else if !self.guide.is_empty() {
-                self.guide
-            } else if automatic {
-                "自动向下滚动中"
-            } else {
-                "将鼠标移入框内向下滚动"
-            });
+            let guide = self
+                .retry
+                .as_ref()
+                .map(long::Notice::text)
+                .unwrap_or(if !running {
+                    "正在处理长图"
+                } else if !self.guide.is_empty() {
+                    self.guide
+                } else if automatic {
+                    "自动向下滚动中"
+                } else {
+                    "将鼠标移入框内向下滚动"
+                });
             view = view.child(
                 div()
                     .border_t_1()
@@ -470,7 +559,11 @@ impl Render for Panel {
                                     .text_color(rgb(p.text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(if !running {
-                                        "已停止采集".into()
+                                        if matches!(self.retry, Some(long::Notice::Failed(..))) {
+                                            "长图已保留，可重试".into()
+                                        } else {
+                                            "长图已保留".into()
+                                        }
                                     } else if self.growth == 0 {
                                         "等待页面滚动".into()
                                     } else {
@@ -492,9 +585,17 @@ impl Render for Panel {
                                 s.child(
                                     div()
                                         .id("toggle-scroll")
+                                        .aria_label(if automatic {
+                                            "切回手动"
+                                        } else {
+                                            "自动滚动"
+                                        })
                                         .rounded(px(7.))
                                         .h(px(32.))
-                                        .button(if running { p.secondary } else { p.disabled })
+                                        .keyboard_button(
+                                            if running { p.secondary } else { p.disabled },
+                                            1,
+                                        )
                                         .flex()
                                         .items_center()
                                         .justify_center()

@@ -299,7 +299,7 @@ fn keycaps(bounds: Rect, scale: f32, keys: &Keys, top: bool) -> Option<Layer> {
     for px in (10..=(20. * scale) as i32).rev() {
         let layouts = labels
             .iter()
-            .map(|name| Layout::plain(Point::default(), name, px))
+            .map(|name| Layout::new(Point::default(), name, px))
             .collect::<anyhow::Result<Vec<_>>>()
             .ok()?;
         let pad = (px / 2).max(4);

@@ -1,7 +1,7 @@
 //! Route IME composition and edits to the text draft, never to screenshot shortcuts.
 use super::super::{
     caret::{self, Caret},
-    text_field::{Field, FieldHost},
+    text_field::{Field, FieldHost, Kind},
 };
 use super::*;
 use crate::annotation::text::Buffer;
@@ -17,7 +17,7 @@ fn history_key(key: &str, ctrl: bool, shift: bool) -> Option<bool> {
 }
 
 impl FieldHost for Overlay {
-    fn focus_field(&mut self, _: bool, _: &mut Context<Self>) -> bool {
+    fn focus_field(&mut self, _: Kind, _: &mut Context<Self>) -> bool {
         !self.closing && !self.expanded && !self.composing()
     }
     fn active_field(&mut self) -> Option<&mut Field> {
@@ -65,6 +65,7 @@ impl Overlay {
         if let Some(field) = self.active_field() {
             field.reveal = true;
         }
+        self.discard = None;
         w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -80,8 +81,17 @@ impl Overlay {
         }
         let mods = e.keystroke.modifiers;
         let (ctrl, shift) = (mods.control, mods.shift);
+        if self.product.is_some() && k == "tab" && !self.composing() {
+            if shift {
+                w.focus_prev(cx)
+            } else {
+                w.focus_next(cx)
+            }
+            return;
+        }
         if self.expanded {
             if k == "escape" && !e.is_held {
+                w.focus(&self.focus, cx);
                 self.expanded = false;
                 cx.notify();
             }
@@ -186,8 +196,18 @@ impl Overlay {
         if self.product.is_some() {
             if k == "escape" {
                 if !e.is_held {
-                    self.leave(Exit::Back, w, cx);
+                    if self.ocr_field().is_some() && self.discard.take().is_some() {
+                        w.focus(&self.focus, cx);
+                        cx.notify();
+                    } else {
+                        self.leave(Exit::Back, w, cx);
+                    }
                 }
+                return;
+            }
+            // GPUI dispatches Space/Enter to the focused control. A bubbled event
+            // must not also save the video or insert a character in the editor.
+            if !self.focus.is_focused(w) && !ctrl && matches!(k, "space" | "enter") {
                 return;
             }
             if matches!(self.product, Some(Product::Video(_))) {
@@ -196,6 +216,9 @@ impl Overlay {
                 } else {
                     self.review_key(e, cx);
                 }
+                return;
+            }
+            if !self.focus.is_focused(w) {
                 return;
             }
             if let Some(field) = self.active_field() {
@@ -239,7 +262,13 @@ impl Overlay {
             let b = self.editor.text_mut().unwrap();
             match k {
                 "enter" if ctrl && self.product.is_none() => self.editor.finish(),
-                "enter" => b.replace(None, "\n", false, None),
+                "enter" => {
+                    if let Err(msg) = b.try_edit(None, "\n", false, None) {
+                        self.error = Some(msg.into());
+                        cx.notify();
+                        return;
+                    }
+                }
                 "backspace" => b.delete(true),
                 "delete" => b.delete(false),
                 "left" | "right" | "home" | "end" => b.navigate(k, shift),
@@ -251,11 +280,14 @@ impl Overlay {
                     }
                 }
                 "a" if ctrl => b.select(0..b.value().len()),
-                "v" if ctrl =>
-                {
+                "v" if ctrl => {
                     #[cfg(not(test))]
-                    if let Some(s) = cx.read_from_clipboard().and_then(|v| v.text()) {
-                        b.replace(None, &s, false, None);
+                    if let Some(s) = cx.read_from_clipboard().and_then(|v| v.text())
+                        && let Err(msg) = b.try_edit(None, &s, false, None)
+                    {
+                        self.error = Some(msg.into());
+                        cx.notify();
+                        return;
                     }
                 }
                 // Printable input arrives through EntityInputHandler. All screenshot
@@ -405,12 +437,6 @@ impl Overlay {
                     if target.is_focused(w) && indicator.visible(w, cx) {
                         let line = caret::anchor(w, point(px(x), px(y)), bounds, px(line_height));
                         let stem = caret::stem(w, line, font_size);
-                        // Only annotations need a contrast edge over arbitrary image pixels.
-                        let halo = stem.dilate(px(1. / w.scale_factor())).intersect(&bounds);
-                        w.paint_quad(
-                            gpui::fill(halo, rgba((colors.panel << 8) | 0xd0))
-                                .corner_radii(halo.size.width / 2.),
-                        );
                         caret::paint(w, stem, colors.caret);
                     }
                 },
@@ -480,8 +506,13 @@ impl EntityInputHandler for Overlay {
         cx: &mut Context<Self>,
     ) {
         if let Some(b) = self.input_mut() {
-            b.replace(r, s, false, None);
-            self.text_changed(w, cx);
+            if let Err(msg) = b.try_edit(r, s, false, None) {
+                self.error = Some(msg.into());
+                w.notify_text_input_changed(&self.focus);
+                cx.notify();
+            } else {
+                self.text_changed(w, cx);
+            }
         }
     }
     fn replace_and_mark_text_in_range(
@@ -493,8 +524,13 @@ impl EntityInputHandler for Overlay {
         cx: &mut Context<Self>,
     ) {
         if let Some(b) = self.input_mut() {
-            b.replace(r, s, true, sel);
-            self.text_changed(w, cx);
+            if let Err(msg) = b.try_edit(r, s, true, sel) {
+                self.error = Some(msg.into());
+                w.notify_text_input_changed(&self.focus);
+                cx.notify();
+            } else {
+                self.text_changed(w, cx);
+            }
         }
     }
     fn bounds_for_range(

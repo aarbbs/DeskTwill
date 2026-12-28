@@ -1,10 +1,45 @@
 use super::super::theme::Button;
 use super::*;
 use anyhow::{Result, ensure};
-use gpui::{AnimationExt, SpringAnimation, SpringConfig};
+
+pub(super) type Confirmation = (String, String, String, bool);
+
+const RELEASE_NOTES: [(Icon, &str, &str); 4] = [
+    (
+        Icon::Grid,
+        "插件与快捷键",
+        "首次启动按截图、便签、剪贴板的顺序启用工具。可在侧栏设置中重新排序。",
+    ),
+    (
+        Icon::Note,
+        "便签",
+        "支持自动保存、搜索和置顶，停用或卸载后保留本机内容。",
+    ),
+    (
+        Icon::History,
+        "剪贴板",
+        "文字和图片分别设置保留条数，不限制历史总占用。记录内容需单独开启。",
+    ),
+    (
+        Icon::Refresh,
+        "程序更新",
+        "支持后台下载、手动确认安装。下载线路和代理统一在「更新与关于」中设置。",
+    ),
+];
+
+#[test]
+fn bundled_notes_match_the_release() {
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        "0.8.0",
+        "请同步更新 RELEASE_NOTES 和版本号"
+    );
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Prompt {
+    Changes,
+    Confirm,
     Welcome {
         login: bool,
         record: bool,
@@ -29,6 +64,8 @@ enum Choice {
 }
 
 pub(super) fn toggle(on: bool, p: &Palette) -> Div {
+    // Commit track and thumb together. A spring here requests frames for the
+    // entire launcher, starting with the old thumb on the new track.
     div()
         .flex()
         .flex_none()
@@ -41,26 +78,22 @@ pub(super) fn toggle(on: bool, p: &Palette) -> Div {
         .border_1()
         .border_color(rgb(if on { p.accent } else { p.muted }))
         .group_hover("switch", |s| s.border_color(rgb(p.accent)))
+        .when(on, |s| s.justify_end())
         .child(
             div()
                 .id("switch-thumb")
                 .size(px(16.))
                 .rounded_full()
                 .bg(rgb(if on { p.panel } else { p.muted }))
-                .shadow_sm()
-                .group_hover("switch", |s| s.bg(rgb(if on { p.panel } else { p.accent })))
-                .group_active("switch", |s| s.shadow(Vec::new()).opacity(0.82))
-                .relative()
-                .with_spring(
-                    "switch-position",
-                    SpringAnimation::new(SpringConfig::new(1600., 80., 1.))
-                        .to(px(if on { 20. } else { 0. }))
-                        .with_epsilon(0.2),
-                    |thumb, left| thumb.left(left),
-                ),
+                .group_active("switch", |s| s.opacity(0.75)),
         )
 }
-pub(super) const LIMITS: [(i64, &str); 3] = [(25, "25 条"), (50, "50 条"), (100, "100 条")];
+pub(super) const LIMITS: [(i64, &str); 4] = [
+    (500, "500 条"),
+    (1000, "1000 条"),
+    (2000, "2000 条"),
+    (5000, "5000 条"),
+];
 
 pub(super) fn segment_track(p: &Palette) -> Div {
     div()
@@ -77,19 +110,31 @@ pub(super) fn segment(
     make_button: impl FnOnce(Button) -> gpui::Stateful<Div>,
 ) -> gpui::Stateful<Div> {
     // Each control must register its hover and pressed styles only once.
-    make_button(if selected { p.primary } else { p.quiet })
+    make_button(if selected { p.primary } else { p.segment })
         .w(px(64.))
         .px_0()
-        .h(px(30.))
-        .rounded(px(7.))
+        .h(px(COMPACT))
+        .border_2()
+        .border_color(rgba(0))
+        .rounded(px(CONTROL_RADIUS))
         .aria_selected(selected)
         .text_size(px(13.))
-        .when(selected, |b| {
-            b.shadow_sm().font_weight(FontWeight::SEMIBOLD)
-        })
+        .font_weight(FontWeight::MEDIUM)
 }
 
 impl Launcher {
+    pub(super) fn show_changes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt.is_some()
+            || self.busy
+            || self.library.composing()
+            || self.settings.listening.is_some()
+        {
+            return;
+        }
+        self.prompt = Some(Prompt::Changes);
+        w.focus(&self.focus, cx);
+        cx.notify();
+    }
     // The underlying page remains mounted, so modal controls have a separate
     // focus order. Tab and Shift+Tab must never enter the editor behind it.
     fn item(
@@ -99,13 +144,12 @@ impl Launcher {
         action: Choice,
         cx: &Context<Launcher>,
     ) -> gpui::Stateful<Div> {
-        let p = palette(cx);
         let slot = match action {
             Choice::Login | Choice::Remember => 0,
             Choice::Record | Choice::Exit => 1,
             Choice::Limit(n) => 2 + LIMITS.iter().position(|(limit, _)| *limit == n).unwrap(),
-            Choice::Later => 5,
-            Choice::Accept => 6,
+            Choice::Later => 6,
+            Choice::Accept => 7,
             Choice::Tray => 2,
             Choice::Cancel => 3,
         };
@@ -118,10 +162,9 @@ impl Launcher {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(34.))
+            .h(px(COMPACT))
             .px(px(15.))
             .rounded(px(8.))
-            .focus_visible(|x| x.border_2().border_color(rgb(p.text)))
             .on_click(cx.listener(move |this, _, w, cx| this.choose(action, w, cx)))
     }
     pub(super) fn reveal_welcome(&self, w: &mut Window, cx: &mut Context<Self>) {
@@ -143,7 +186,9 @@ impl Launcher {
         cx.notify();
     }
     pub(super) fn apply_options(&mut self, next: Options, cx: &mut Context<Self>) -> Result<()> {
-        let changed = self.prefs.keys[0] != next.keys[0];
+        let was_enabled = plugins::CAPTURE.enabled(&self.prefs);
+        let enabled = plugins::CAPTURE.enabled(&next);
+        let changed = was_enabled && enabled && self.prefs.keys[0] != next.keys[0];
         if changed {
             ensure!(
                 self.key.change(&next.keys[0]),
@@ -161,7 +206,23 @@ impl Launcher {
             }
             anyhow::bail!("无法保存设置，请检查本地数据目录")
         }
-        cx.set_global(next.capture);
+        if was_enabled != enabled {
+            if enabled {
+                self.key.enable(&next.keys[0]);
+            } else {
+                self.key.disable();
+                self.retry = None;
+                self.message = None;
+                self.failed = false;
+            }
+        }
+        if self.prefs.plugins != next.plugins {
+            self.tray
+                .set_plugins(plugins::NOTES.enabled(&next), plugins::CLIPS.enabled(&next));
+        }
+        if next.capture != self.prefs.capture {
+            cx.set_global(next.capture);
+        }
         self.prefs = next;
         cx.notify();
         Ok(())
@@ -207,6 +268,7 @@ impl Launcher {
     }
     pub(super) fn request_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || matches!(self.update, updates::State::Installing)
             || matches!(self.prompt, Some(Prompt::Close { .. }))
             || !self.save_before_close(cx)
         {
@@ -260,6 +322,28 @@ impl Launcher {
     }
     fn choose(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
         self.prompt_error = None;
+        if matches!(self.prompt, Some(Prompt::Confirm)) {
+            let accept = matches!(choice, Choice::Accept);
+            self.prompt = None;
+            w.focus(&self.focus, cx);
+            if self.settings.visible {
+                self.resolve_setting(accept, w, cx);
+            } else if self.library.confirming() {
+                self.library_command(
+                    if accept {
+                        Command::Confirm
+                    } else {
+                        Command::Cancel
+                    },
+                    w,
+                    cx,
+                );
+            } else {
+                self.resolve_removal(accept, w, cx);
+            }
+            cx.notify();
+            return;
+        }
         match (&mut self.prompt, choice) {
             (Some(Prompt::Welcome { login, .. }), Choice::Login) => *login = !*login,
             (Some(Prompt::Welcome { record, .. }), Choice::Record) => *record = !*record,
@@ -323,10 +407,12 @@ impl Launcher {
             "escape" => self.choose(Choice::Cancel, w, cx),
             "tab" => {
                 let order: &[usize] = match (self.prompt, plugins::pending(&self.prefs)) {
+                    (Some(Prompt::Changes), _) => &[6, 3],
+                    (Some(Prompt::Confirm), _) => &[6, 7, 3],
                     (Some(Prompt::Close { .. }), _) => &[0, 1, 2, 3],
-                    (_, None) => &[0, 5, 6],
-                    (_, Some(p)) if p.scope != plugins::HISTORY.scope => &[0, 1, 5, 6],
-                    _ => &[0, 1, 2, 3, 4, 5, 6],
+                    (_, None) => &[0, 6, 7],
+                    (_, Some(p)) if p.scope != plugins::HISTORY.scope => &[0, 1, 6, 7],
+                    _ => &[0, 1, 2, 3, 4, 5, 6, 7],
                 };
                 let active = order
                     .iter()
@@ -359,18 +445,10 @@ impl Launcher {
     pub(super) fn prompt_view(&self, prompt: Prompt, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let button = |text, choice, style| self.item(text, style, choice, cx).child(text);
-        let card = div()
-            .flex()
-            .flex_col()
-            .bg(rgb(p.panel))
-            .text_color(rgb(p.text))
-            .border_1()
-            .border_color(rgb(p.line))
-            .rounded(px(16.))
-            .shadow_lg();
+        let card = card_style(p);
         let row = |title: &'static str, subtitle: &'static str, on: bool, action| {
             self.item(title, p.quiet, action, cx)
-                .h(px(65.))
+                .h(px(64.))
                 .px(px(8.))
                 .w_full()
                 .justify_between()
@@ -404,7 +482,105 @@ impl Launcher {
                 .text_color(rgb(p.error))
                 .child(message)
         };
+        let dialog = |title: String, width: f32| {
+            let card = card_style(p);
+            card.w(px(width))
+                .px(px(20.))
+                .py(px(17.))
+                .rounded(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(17.))
+                                .line_height(px(25.))
+                                .child(title),
+                        )
+                        .child(
+                            self.item("取消", p.dismiss, Choice::Cancel, cx)
+                                .size(px(26.))
+                                .px_0()
+                                .tooltip(|_, cx| cx.new(|_| Tip("取消 · Esc")).into())
+                                .child(icon(Icon::Close, 16., p.muted)),
+                        ),
+                )
+        };
         match prompt {
+            Prompt::Changes => dialog(
+                format!("DeskTwill {} 的更新内容", env!("CARGO_PKG_VERSION")),
+                480.,
+            )
+            .children(RELEASE_NOTES.map(|(glyph, title, detail)| {
+                div()
+                    .mt(px(15.))
+                    .flex()
+                    .gap(px(12.))
+                    .child(icon(glyph, 19., p.accent).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .text_color(rgb(p.muted))
+                                    .child(detail),
+                            ),
+                    )
+            }))
+            .child(div().mt(px(20.)).flex().justify_end().child(button(
+                "知道了",
+                Choice::Later,
+                p.primary,
+            ))),
+            Prompt::Confirm => {
+                let (title, detail, ok, danger) = if self.settings.visible {
+                    self.settings.confirmation(&self.update)
+                } else if self.library.confirming() {
+                    self.library.confirmation()
+                } else {
+                    self.removal_confirmation()
+                };
+                dialog(title, 408.)
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .line_height(px(21.))
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .mt(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .child(
+                                self.item("取消操作", p.secondary, Choice::Later, cx)
+                                    .aria_label("取消")
+                                    .child("取消"),
+                            )
+                            .child(
+                                self.item(
+                                    "确认操作",
+                                    if danger { p.danger } else { p.primary },
+                                    Choice::Accept,
+                                    cx,
+                                )
+                                .aria_label(ok.clone())
+                                .child(ok),
+                            ),
+                    )
+            }
             Prompt::Welcome {
                 login,
                 record,
@@ -420,25 +596,16 @@ impl Launcher {
                         button(t, Choice::Limit(n), style)
                     }));
                 }
-                card.w(px(462.))
+                card.w(px(508.))
                     .px(px(24.))
-                    .py(px(22.))
+                    .py(px(24.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(13.))
+                            .gap(px(12.))
                             .mb(px(16.))
-                            .child(
-                                div()
-                                    .size(px(40.))
-                                    .rounded(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(gradient(0x7065ff, 0x4136c4))
-                                    .child(icon(Icon::Mark, 29., 0xffffff)),
-                            )
+                            .child(brand(40.))
                             .child(
                                 div()
                                     .flex()
@@ -446,10 +613,10 @@ impl Launcher {
                                     .gap(px(3.))
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(px(20.))
                                             .line_height(px(27.))
-                                            .child("欢迎使用 DeskTwill"),
+                                            .child(if history { "启动与剪贴板设置" } else { "启动设置" }),
                                     )
                                     .child(
                                         div()
@@ -460,9 +627,9 @@ impl Launcher {
                                                 p.muted
                                             }))
                                             .child(if trimming {
-                                                format!("确认后将删除最早的 {remove} 条历史记录，便签不受影响。")
+                                                format!("确认后将删除最早的 {remove} 条文字记录，便签不受影响。")
                                             } else {
-                                                "选择启动和记录偏好，之后可在设置中更改。".into()
+                                                "可在常规设置和剪贴板插件中更改".into()
                                             }),
                                     ),
                             ),
@@ -490,7 +657,7 @@ impl Launcher {
                             .when(history, |g| {
                                 g.child(
                                     div()
-                                        .h(px(43.))
+                                        .h(px(44.))
                                         .px(px(8.))
                                         .flex()
                                         .items_center()
@@ -499,7 +666,7 @@ impl Launcher {
                                             div()
                                                 .text_size(px(13.))
                                                 .text_color(rgb(p.muted))
-                                                .child("历史保留上限"),
+                                                .child("文字条数上限"),
                                         )
                                         .child(counts),
                                 )
@@ -514,7 +681,7 @@ impl Launcher {
                             .items_center()
                             .justify_end()
                             .gap(px(10.))
-                            .mt(px(21.))
+                            .mt(px(20.))
                             .child(button("稍后设置", Choice::Later, p.quiet))
                             .child(button("确认并开始", Choice::Accept, p.primary)),
                     )
@@ -531,39 +698,18 @@ impl Launcher {
                     .when(remember, |c| {
                         c.bg(rgb(p.accent)).child(icon(Icon::Check, 13., p.panel))
                     });
-                card.w(px(384.))
-                    .px(px(20.))
-                    .py(px(17.))
-                    .rounded(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(17.))
-                                    .line_height(px(25.))
-                                    .child("关闭 DeskTwill？"),
-                            )
-                            .child(
-                                self.item("取消", p.dismiss, Choice::Cancel, cx)
-                                    .size(px(26.))
-                                    .px_0()
-                                    .tooltip(|_, cx| cx.new(|_| Tip("取消 · Esc")).into())
-                                    .child(icon(Icon::Close, 16., p.muted)),
-                            ),
-                    )
+                dialog("关闭 DeskTwill？".to_owned(), 384.)
                     .child(
                         div()
                             .mt(px(6.))
                             .text_color(rgb(p.muted))
                             .text_size(px(13.))
                             .child(if self.library.recording {
-                                "最小化到托盘后，快捷键和剪贴板记录仍可用。"
-                            } else {
+                                "最小化到托盘后，剪贴板仍会记录新内容。"
+                            } else if self.key.label.is_some() {
                                 "最小化到托盘后，仍可使用全局截图快捷键。"
+                            } else {
+                                "最小化到托盘后，单击托盘图标可恢复主窗口。"
                             }),
                     )
                     .when_some(self.prompt_error.clone(), |s, e| {
@@ -573,14 +719,14 @@ impl Launcher {
                         div()
                             .flex()
                             .items_center()
-                            .mt(px(21.))
+                            .mt(px(20.))
                             .gap(px(8.))
                             .text_size(px(13.))
                             .child(
                                 self.item("记住我的选择", p.quiet, Choice::Remember, cx)
                                     .px(px(5.))
                                     .ml(px(-5.))
-                                    .gap(px(7.))
+                                    .gap(px(8.))
                                     .aria_selected(remember)
                                     .tooltip(|_, cx| {
                                         cx.new(|_| Tip("可在「设置 · 常规」中更改")).into()
@@ -605,4 +751,16 @@ impl Launcher {
             }
         }
     }
+}
+
+fn card_style(p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .bg(rgb(p.panel))
+        .text_color(rgb(p.text))
+        .border_1()
+        .border_color(rgb(p.line))
+        .rounded(px(16.))
+        .shadow_lg()
 }

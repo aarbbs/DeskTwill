@@ -79,6 +79,7 @@ pub enum Action {
     Notes,
     History,
     Settings,
+    Update,
     Quit,
 }
 pub fn existing(startup: bool) -> bool {
@@ -216,6 +217,36 @@ impl Tray {
         super::smoke::TRAY_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         self.attached && !isolated() && self.hook.ensure_icon(self.h)
     }
+    pub fn announce(&self, version: &semver::Version) -> bool {
+        if isolated() || unsafe { GetForegroundWindow() == self.h } || !self.install() {
+            return false;
+        }
+        let mut info = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.h,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
+        let title = format!("DeskTwill {version} 可用");
+        for (dest, src) in info
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(title.encode_utf16())
+        {
+            *dest = src;
+        }
+        for (dest, src) in info
+            .szInfo
+            .iter_mut()
+            .zip("点击查看更新内容。安装前需要手动确认。".encode_utf16())
+        {
+            *dest = src;
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &info) != 0 }
+    }
     pub fn hide(&self) -> bool {
         if !self.install() {
             return false;
@@ -258,6 +289,7 @@ unsafe extern "system" fn proc(
             } else {
                 match lp as u32 {
                     WM_LBUTTONUP => Some(Action::Show),
+                    NIN_BALLOONUSERCLICK => Some(Action::Update),
                     WM_RBUTTONUP => menu(h, hook.plugins.get()),
                     _ => None,
                 }

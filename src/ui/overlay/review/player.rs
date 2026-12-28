@@ -139,7 +139,7 @@ impl Overlay {
                 .aria_label(name)
                 .rounded_full()
                 .justify_center()
-                .button(p.primary)
+                .keyboard_button(p.primary, 1)
                 .child(icon(
                     if playing { Icon::Pause } else { Icon::Play },
                     20.,
@@ -200,7 +200,7 @@ impl Overlay {
                     .aria_label(if audible { "静音" } else { "播放录音" })
                     .rounded(px(8.))
                     .justify_center()
-                    .button(p.quiet)
+                    .keyboard_button(p.quiet, 1)
                     .child(icon(
                         if audible { Icon::Volume } else { Icon::Muted },
                         19.,

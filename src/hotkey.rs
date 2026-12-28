@@ -52,6 +52,7 @@ pub fn valid(label: &str, global: bool) -> bool {
                 | "Ctrl + X"
                 | "Ctrl + Z"
                 | "Ctrl + Y"
+                | "Ctrl + Shift + Z"
                 | "Ctrl + F"
                 | "Ctrl + A"
                 | "F10"
@@ -89,9 +90,34 @@ impl Hotkey {
     pub fn message_thread(&self) -> u32 {
         self.thread_id
     }
-    pub fn register(requested: &str, isolated: bool) -> (Self, async_channel::Receiver<()>) {
+    pub fn register(
+        requested: Option<&str>,
+        isolated: bool,
+    ) -> (Self, async_channel::Receiver<()>) {
         let (tx, rx) = async_channel::bounded(1);
-        (Self::start(requested, tx, isolated, true), rx)
+        let mut key = Self::inactive(tx, isolated);
+        if let Some(label) = requested {
+            key.enable(label);
+        }
+        (key, rx)
+    }
+
+    // Keep the event channel alive while the capture plugin is absent.
+    fn inactive(tx: async_channel::Sender<()>, isolated: bool) -> Self {
+        Self {
+            label: None,
+            requested: String::new(),
+            thread_id: 0,
+            worker: None,
+            tx,
+            isolated,
+        }
+    }
+    pub fn disable(&mut self) {
+        *self = Self::inactive(self.tx.clone(), self.isolated);
+    }
+    pub fn enable(&mut self, label: &str) {
+        *self = Self::start(label, self.tx.clone(), self.isolated, true);
     }
     // Reserve the new chord before releasing the old one.
     pub fn change(&mut self, requested: &str) -> bool {
@@ -183,8 +209,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_and_reinstalling_capture_releases_the_worker() {
+        let (mut key, rx) = Hotkey::register(None, true);
+        assert!(key.label.is_none() && key.worker.is_none());
+        for _ in 0..2 {
+            key.enable(DEFAULTS[0]);
+            assert_eq!(key.label.as_deref(), Some(DEFAULTS[0]));
+            key.disable();
+            assert!(key.label.is_none() && key.worker.is_none() && !rx.is_closed());
+        }
+    }
+    #[test]
     fn changing_keys_preserves_receiver() {
-        let (mut key, rx) = Hotkey::register(DEFAULTS[0], true);
+        let (mut key, rx) = Hotkey::register(Some(DEFAULTS[0]), true);
         assert!(key.change("Ctrl + Alt + G"));
         assert!(!key.change("Shift + A"));
         assert_eq!(key.label.as_deref(), Some("Ctrl + Alt + G"));
@@ -197,7 +234,7 @@ mod tests {
         unsafe {
             // Either this test or a pre-existing holder now occupies the preferred chord.
             let held = RegisterHotKey(null_mut(), 73, MOD_CONTROL | MOD_SHIFT, VK_A as u32) != 0;
-            let (key, rx) = Hotkey::register(DEFAULTS[0], false);
+            let (key, rx) = Hotkey::register(Some(DEFAULTS[0]), false);
             if held {
                 UnregisterHotKey(null_mut(), 73);
             }
@@ -210,9 +247,16 @@ mod tests {
             }
             drop(key);
             if held {
-                let (primary, _) = Hotkey::register(DEFAULTS[0], false);
+                let (primary, _) = Hotkey::register(Some(DEFAULTS[0]), false);
                 assert!(!primary.conflict());
             }
         }
+    }
+}
+
+#[test]
+fn editor_undo_and_redo_are_reserved() {
+    for key in ["Ctrl + Shift + Z", "Ctrl + Z", "Ctrl + Y"] {
+        assert!(!valid(key, false) && !valid(key, true));
     }
 }

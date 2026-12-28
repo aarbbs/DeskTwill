@@ -15,10 +15,11 @@ impl Launcher {
         self.market.busy = Some(HISTORY_JOB.into());
         self.market.notice = None;
         cx.notify();
+        let net = self.prefs.network.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { plugin.history() })
+                .spawn(async move { plugin.history(&net) })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 this.market.busy = None;
@@ -49,7 +50,8 @@ impl Launcher {
         let current = card
             .enabled
             .map(|_| card.upgrade_from.as_ref().unwrap_or(&card.version));
-        let pending = current != Some(&card.version)
+        let pending = !card.date.is_empty()
+            && current != Some(&card.version)
             && !history.releases.iter().any(|r| r.version == card.version);
         let can_complete = card.native.is_none()
             && current.is_some_and(|v| {
@@ -65,7 +67,7 @@ impl Launcher {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .rounded(px(13.))
+            .rounded(px(PANEL_RADIUS))
             .border_1()
             .border_color(rgb(p.line))
             .bg(rgb(p.panel));
@@ -136,40 +138,26 @@ impl Launcher {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .px(px(22.))
+            .px(px(PAGE_INSET))
             .pt(px(8.))
-            .pb(px(18.))
+            .pb(px(EDGE))
             .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
+                    .gap(px(10.))
                     .h(px(44.))
                     .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(21.))
-                            .child("更新日志"),
+                        back_button("history-back", "返回市场", p)
+                            .on_click(cx.listener(|this, _, w, cx| this.leave_history(w, cx))),
                     )
                     .child(
                         div()
-                            .id("history-back")
-                            .aria_label("返回插件市场")
-                            .tab_index(1)
-                            .button(p.quiet)
-                            .h(px(32.))
-                            .px(px(12.))
-                            .rounded(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(13.))
-                            .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
-                            .child(icon(Icon::Back, 16., p.accent))
-                            .child("返回市场")
-                            .on_click(cx.listener(|this, _, w, cx| this.leave_history(w, cx))),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(20.))
+                            .child("更新日志"),
                     ),
             )
             .child(self.plugin_card(card, false, cx))
@@ -214,7 +202,7 @@ impl Launcher {
                                         .h(px(28.))
                                         .flex()
                                         .items_center()
-                                        .rounded(px(7.))
+                                        .rounded(px(CONTROL_RADIUS))
                                         .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
                                         .child("补齐日志")
                                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -258,7 +246,7 @@ fn release_row(
     div()
         .flex()
         .flex_none()
-        .gap(px(14.))
+        .gap(px(16.))
         .px(px(20.))
         .py(px(16.))
         .border_b_1()

@@ -8,10 +8,17 @@ pub(super) struct Draft {
     pub(super) id: Option<i64>,
     pub(super) field: Field,
     pub(super) saved: String,
+    // Autosave advances saved, but must not end an editing session.
+    original: String,
     autosave: Option<Task<()>>,
 }
 
 impl Draft {
+    pub(super) fn can_finish(&self) -> bool {
+        let text = self.field.buffer.value();
+        self.field.buffer.marked.is_none() && !text.trim().is_empty() && text != self.original
+    }
+
     pub(super) fn new(id: Option<i64>, text: &str) -> Self {
         let field = Field::new(text);
         let saved = if id.is_some() {
@@ -22,6 +29,7 @@ impl Draft {
         Self {
             id,
             field,
+            original: saved.clone(),
             saved,
             autosave: None,
         }
@@ -29,7 +37,14 @@ impl Draft {
 }
 
 impl FieldHost for Launcher {
-    fn focus_field(&mut self, search: bool, cx: &mut Context<Self>) -> bool {
+    fn focus_field(&mut self, kind: Kind, cx: &mut Context<Self>) -> bool {
+        let search = matches!(kind, Kind::Search | Kind::ToolSearch);
+        if self.prompt.is_some() {
+            return false;
+        }
+        if self.settings.has_input() {
+            return self.settings.focus_input(kind);
+        }
         if self.library.composing() || (search && !self.save_before_close(cx)) {
             return false;
         }
@@ -43,21 +58,48 @@ impl FieldHost for Launcher {
     }
 
     fn active_field(&mut self) -> Option<&mut Field> {
+        if self.settings.visible || self.prompt.is_some() {
+            return self.input_mut();
+        }
         self.library.pointer_field_mut()
     }
 }
 
 impl Launcher {
-    fn editor_changed(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if self.library.section == Section::Tool {
-            self.library.tool.edited();
-            self.library.notice = None;
+    fn input(&self) -> Option<&Field> {
+        if self.prompt.is_some() {
+            return None;
+        }
+        if self.settings.visible {
+            return self
+                .settings
+                .input_active
+                .then_some(self.settings.active_input());
+        }
+        self.library.input()
+    }
+    fn input_mut(&mut self) -> Option<&mut Field> {
+        if self.prompt.is_some() {
+            return None;
+        }
+        if self.settings.visible {
+            return self
+                .settings
+                .input_active
+                .then_some(self.settings.active_input_mut());
+        }
+        self.library.input_mut()
+    }
+    pub(super) fn editor_changed(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.settings.input_active {
+            self.settings.active_input_mut().reveal = true;
+            self.settings.notice = None;
             w.notify_text_input_changed(&self.focus);
             cx.notify();
             return;
         }
-        if self.library.section == Section::Counter {
-            self.library.counter.reveal = true;
+        if self.library.section == Section::Tool {
+            self.library.tool.edited();
             self.library.notice = None;
             w.notify_text_input_changed(&self.focus);
             cx.notify();
@@ -74,7 +116,6 @@ impl Launcher {
         };
         draft.field.reveal = true;
         self.library.notice = None;
-        self.library.discard = false;
         draft.autosave = None;
         if draft.field.buffer.marked.is_none() && draft.field.buffer.value() != draft.saved {
             draft.autosave = Some(cx.spawn(async move |view, cx| {
@@ -102,7 +143,8 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let searching = self.library.searching;
-        let tools = self.library.section == Section::Tools;
+        let section = self.library.section;
+        let tools = section == Section::Home;
         let notes = self.library.section == Section::Notes;
         let Some(draft) = self.library.input_mut() else {
             return;
@@ -120,14 +162,15 @@ impl Launcher {
         if tools && matches!(key, "enter" | "escape") {
             if !event.is_held {
                 if key == "enter" {
-                    if let Some((_, first)) = self.filtered_tools().first() {
-                        self.open_entry(&first.id, Section::Tools, w, cx);
+                    if let Some(first) = self.filtered_tools().first() {
+                        self.open_home_entry(first, w, cx);
                     }
-                } else if draft.buffer.value().is_empty() {
-                    self.library_command(Command::Back, w, cx);
-                } else {
+                } else if !draft.buffer.value().is_empty() {
                     self.library.tool_query = Field::default();
                     self.editor_changed(w, cx);
+                } else {
+                    self.library.searching = false;
+                    cx.notify();
                 }
             }
             return;
@@ -144,12 +187,26 @@ impl Launcher {
             );
             return;
         }
-        match key {
-            "escape" | "enter" if key == "escape" || ctrl => {
-                if !event.is_held {
-                    self.library_command(Command::Back, w, cx)
+        if let Some(action) = editor_action(section, key, ctrl) {
+            if notes
+                && ctrl
+                && key == "enter"
+                && !self.library.draft.as_ref().is_some_and(Draft::can_finish)
+            {
+                return;
+            }
+            if !event.is_held {
+                match action {
+                    EditorAction::Run => {
+                        self.run_tool(cx);
+                        cx.notify();
+                    }
+                    EditorAction::Back => self.library_command(Command::Back, w, cx),
                 }
             }
+            return;
+        }
+        match key {
             "s" if ctrl && notes && !searching => {
                 self.library.notice = Some(if draft.buffer.value().trim().is_empty() {
                     ("请输入便签内容", true)
@@ -174,14 +231,12 @@ impl Launcher {
     pub(super) fn field(&mut self, search: bool, cx: &mut Context<Self>) -> Div {
         let active = self.prompt.is_none() && search == self.library.searching;
         let (field, kind) = if search {
-            let kind = if self.library.section == Section::Tools {
+            let kind = if self.library.section == Section::Home {
                 Kind::ToolSearch
             } else {
                 Kind::Search
             };
             (self.library.query_mut(), kind)
-        } else if self.library.section == Section::Counter {
-            (&mut self.library.counter, Kind::Counter)
         } else if self.library.section == Section::Tool {
             (&mut self.library.tool.input, Kind::Plugin)
         } else {
@@ -198,8 +253,8 @@ impl Launcher {
         let (status, error) = self.library.notice.unwrap_or_else(|| {
             if text.trim().is_empty() && draft.id.is_some() {
                 ("内容为空，返回时保留原文", true)
-            } else if text.len() >= MAX_BYTES - 4 {
-                ("已接近 16 KiB 上限", true)
+            } else if text.len() >= MAX_BYTES * 9 / 10 {
+                ("已接近 64 KiB 上限", true)
             } else if text.is_empty() {
                 ("输入后自动保存到本机", false)
             } else if !draft.field.editing() {
@@ -232,7 +287,7 @@ impl Launcher {
                     .child(icon(
                         if error { Icon::Shield } else { Icon::Note },
                         16.,
-                        if error { p.error } else { p.warning },
+                        if error { p.error } else { p.muted },
                     ))
                     .child(
                         div()
@@ -241,8 +296,13 @@ impl Launcher {
                             .child(status),
                     )
                     .child(format!(
-                        "{} 字符   ·   Ctrl + Enter 完成",
-                        text.chars().count()
+                        "{} 字符   ·   {}",
+                        draft.field.buffer.characters(),
+                        if draft.can_finish() {
+                            "Ctrl + Enter 完成"
+                        } else {
+                            "Esc 返回"
+                        }
                     )),
             )
     }
@@ -256,7 +316,7 @@ impl EntityInputHandler for Launcher {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let b = &self.library.input().filter(|d| d.editing())?.buffer;
+        let b = &self.input().filter(|d| d.editing())?.buffer;
         let bytes = b.bytes(range);
         *actual = Some(b.utf16(bytes.clone()));
         Some(b.value()[bytes].into())
@@ -267,14 +327,14 @@ impl EntityInputHandler for Launcher {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let b = &self.library.input().filter(|d| d.editing())?.buffer;
+        let b = &self.input().filter(|d| d.editing())?.buffer;
         Some(UTF16Selection {
             range: b.utf16(b.selection()),
             reversed: b.reversed(),
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.library.input_mut().filter(|d| d.editing()) {
+        if let Some(d) = self.input_mut().filter(|d| d.editing()) {
             d.buffer.select(d.buffer.bytes(r));
             d.reveal = true;
             w.notify_text_selection_changed(&self.focus);
@@ -283,8 +343,7 @@ impl EntityInputHandler for Launcher {
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         Some(
-            self.library
-                .input()
+            self.input()
                 .filter(|d| d.editing())?
                 .buffer
                 .value()
@@ -293,11 +352,11 @@ impl EntityInputHandler for Launcher {
         )
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let b = &self.library.input().filter(|d| d.editing())?.buffer;
+        let b = &self.input().filter(|d| d.editing())?.buffer;
         Some(b.utf16(b.marked.clone()?))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.library.input_mut().filter(|d| d.editing()) {
+        if let Some(d) = self.input_mut().filter(|d| d.editing()) {
             d.buffer.clear_mark(false);
             self.editor_changed(w, cx);
         }
@@ -309,9 +368,18 @@ impl EntityInputHandler for Launcher {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(d) = self.library.input_mut().filter(|d| d.editing()) {
-            d.buffer.replace(r, s, false, None);
-            self.editor_changed(w, cx);
+        if let Some(d) = self.input_mut().filter(|d| d.editing()) {
+            if let Err(msg) = d.buffer.try_edit(r, s, false, None) {
+                if self.settings.input_active {
+                    self.settings.notice = Some(msg.into());
+                } else {
+                    self.library.notice = Some((msg, true));
+                }
+                w.notify_text_input_changed(&self.focus);
+                cx.notify();
+            } else {
+                self.editor_changed(w, cx);
+            }
         }
     }
     fn replace_and_mark_text_in_range(
@@ -322,9 +390,18 @@ impl EntityInputHandler for Launcher {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(d) = self.library.input_mut().filter(|d| d.editing()) {
-            d.buffer.replace(r, s, true, sel);
-            self.editor_changed(w, cx);
+        if let Some(d) = self.input_mut().filter(|d| d.editing()) {
+            if let Err(msg) = d.buffer.try_edit(r, s, true, sel) {
+                if self.settings.input_active {
+                    self.settings.notice = Some(msg.into());
+                } else {
+                    self.library.notice = Some((msg, true));
+                }
+                w.notify_text_input_changed(&self.focus);
+                cx.notify();
+            } else {
+                self.editor_changed(w, cx);
+            }
         }
     }
     fn bounds_for_range(
@@ -334,7 +411,7 @@ impl EntityInputHandler for Launcher {
         w: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let d = self.library.input().filter(|d| d.editing())?;
+        let d = self.input().filter(|d| d.editing())?;
         d.caret(d.buffer.bytes(r).start, w)
     }
     fn character_index_for_point(
@@ -343,11 +420,48 @@ impl EntityInputHandler for Launcher {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let d = self.library.input().filter(|d| d.editing())?;
+        let d = self.input().filter(|d| d.editing())?;
         let i = d.index(p);
         Some(d.buffer.utf16(i..i).start)
     }
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.library.input().is_some_and(Field::editing)
+        self.input().is_some_and(Field::editing)
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum EditorAction {
+    Run,
+    Back,
+}
+
+fn editor_action(section: Section, key: &str, ctrl: bool) -> Option<EditorAction> {
+    match (section, key, ctrl) {
+        (_, "escape", _) | (Section::Notes, "enter", true) => Some(EditorAction::Back),
+        (Section::Tool, "enter", true) => Some(EditorAction::Run),
+        _ => None,
+    }
+}
+
+#[test]
+fn ctrl_enter_keeps_plugin_input() {
+    use EditorAction::{Back, Run};
+    assert_eq!(editor_action(Section::Tool, "enter", true), Some(Run));
+    assert_eq!(editor_action(Section::Tool, "enter", false), None);
+    assert_eq!(editor_action(Section::Notes, "enter", true), Some(Back));
+    assert_eq!(editor_action(Section::Tool, "escape", false), Some(Back));
+}
+
+#[test]
+fn finishing_requires_a_real_change_even_across_autosave() {
+    let mut draft = Draft::new(Some(1), "原文");
+    assert!(!draft.can_finish());
+    draft.field = Field::new("修改后");
+    draft.saved = "修改后".into();
+    assert!(draft.can_finish());
+    draft.field = Field::new("原文");
+    assert!(!draft.can_finish());
+    draft.field = Field::new("  ");
+    assert!(!draft.can_finish());
+    assert!(!Draft::new(None, "").can_finish());
 }

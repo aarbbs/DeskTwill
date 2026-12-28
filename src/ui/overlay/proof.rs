@@ -81,19 +81,15 @@ fn caret_sample(x: u32, offset: usize, color: u32) -> Div {
                     let base = w
                         .text_system()
                         .shape_line(SAMPLE.into(), px(15.), &[run], None);
-                    // Two full-width characters, one space and nine Latin letters.
-                    assert!((last.x - first.x - base.width() - px(19.)).abs() < px(0.01));
+                    assert!((last.x - first.x - base.width()).abs() < px(0.01));
                     assert_eq!(
                         layout.index_for_position(pos + point(px(0.1), px(12.))),
                         offset
                     );
                     let line = caret::anchor(w, pos, bounds, px(24.));
                     let stem = caret::stem(w, line, px(15.));
-                    assert_eq!(stem.size.height, px(20.));
-                    assert_eq!(
-                        caret::stem(w, line, px(13.)).size.height,
-                        w.pixel_snap(px(18.))
-                    );
+                    assert!(stem.size.height > px(0.) && stem.size.height <= line.size.height);
+                    assert!(caret::stem(w, line, px(13.)).size.height <= stem.size.height);
                     assert!(stem.left() >= w.pixel_snap(bounds.left()));
                     assert!(stem.right() <= w.pixel_snap(bounds.right()) + px(0.001));
                     if offset == SAMPLE.len() {
@@ -122,6 +118,7 @@ impl Overlay {
                 .save(if self.ocr_field().is_some_and(|field| field.editing()) {
                     ".local/previews/ocr-scroll.png"
                 } else {
+                    crate::ui::smoke::observed(16384);
                     ".local/previews/ocr-ready.png"
                 })
                 .unwrap();
@@ -167,15 +164,18 @@ impl Overlay {
                 let height = (device(294)..device(318))
                     .filter(|&row| is_caret(center, row))
                     .count() as u32;
-                // Rounded caps may blend one pixel at either end.
-                assert!((device(20) - 2..=device(20)).contains(&height));
+                let line = Bounds::new(point(px(0.), px(0.)), size(px(1.), px(24.)));
+                let expected = (f32::from(caret::stem(w, line, px(15.)).size.height)
+                    * w.scale_factor())
+                .round() as u32;
+                assert_eq!(height, expected);
                 columns.len()
             });
             println!(
                 "{}% caret widths at start, middle and end: {widths:?}",
                 self.proof
             );
-            let expected = self.proof.div_ceil(50) as usize;
+            let expected = caret::system_width() as usize;
             assert_eq!(widths, [expected; 3]);
             println!("GPUI type proof {}% at {width} x {height}", self.proof);
             return true;

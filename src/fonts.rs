@@ -11,23 +11,6 @@ pub const FAMILIES: [&str; 6] = [
     "Segoe UI",
 ];
 
-/// Extra advance after a whole grapheme. Keep the native spacing of joining
-/// scripts and zero-width controls, and give full-width text a little more air.
-pub fn letter_spacing(cluster: &str, size: f32) -> f32 {
-    let units = match cluster.chars().next() {
-        Some(
-            '\u{2e80}'..='\u{9fff}'
-            | '\u{ac00}'..='\u{d7af}'
-            | '\u{f900}'..='\u{faff}'
-            | '\u{ff01}'..='\u{ff60}'
-            | '\u{20000}'..='\u{323af}',
-        ) => 1.5,
-        Some(' '..='~' | '\u{c0}'..='\u{2af}' | '\u{370}'..='\u{52f}') => 1.,
-        _ => 0.,
-    };
-    units * (size / 15.)
-}
-
 unsafe extern "system" fn found(
     _: *const LOGFONTW,
     _: *const TEXTMETRICW,
@@ -61,16 +44,14 @@ pub fn primary() -> &'static str {
 fn annotation_spacing_matches_the_caret_and_selection() {
     use crate::annotation::Layout;
     let text = "中文A1";
-    let plain = Layout::plain(Default::default(), text, 30).unwrap();
-    let spaced = Layout::new(Default::default(), text, 30).unwrap();
-    for (i, extra) in [(0, 0), (3, 3), (6, 6), (7, 8), (8, 10)] {
-        let pos = spaced.caret(i);
-        assert_eq!(pos.x - plain.caret(i).x, extra);
-        assert_eq!(spaced.index(pos), i);
+    let layout = Layout::new(Default::default(), text, 30).unwrap();
+    for i in [0, 3, 6, 7, 8] {
+        let pos = layout.caret(i);
+        assert_eq!(layout.index(pos), i);
     }
-    let selection = spaced.highlights(3..7);
-    assert_eq!(selection[0].x, spaced.caret(3).x);
-    assert_eq!(selection[0].right, spaced.caret(7).x);
+    let selection = layout.highlights(3..7);
+    assert_eq!(selection[0].x, layout.caret(3).x);
+    assert_eq!(selection[0].right, layout.caret(7).x);
 }
 
 #[cfg(test)]

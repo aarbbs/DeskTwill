@@ -88,11 +88,54 @@ fn publish(owner: HWND, action: Action, image: Cow<'_, Bitmap>) -> Result<Option
     }
 }
 
+// Only a locally staged dist build can opt into the synthetic inspection profile.
+// Never redirect login startup or isolated launch checks.
+fn inspection_dir() -> Option<&'static std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if desktop::isolated()
+            || !std::env::args_os().any(|a| a == "--preview")
+            || std::env::args_os().any(|a| a == "--startup")
+        {
+            return None;
+        }
+        staged_inspection_dir(&std::env::current_exe().ok()?)
+    })
+    .as_ref()
+}
+
+fn staged_inspection_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dist = exe.parent()?;
+    if dist.file_name()? != "dist" {
+        return None;
+    }
+    let local = dist.parent()?.join(".local");
+    let path = local.join("inspect-10000/DeskTwill");
+    path.join("desktwill.sqlite3").is_file().then_some(path)
+}
+
+#[test]
+fn inspection_requires_a_staged_binary_and_separate_profile() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let local = root.path().join(".local");
+    let dir = local.join("inspect-10000/DeskTwill");
+    let exe = root.path().join("dist/DeskTwill.exe");
+    std::fs::create_dir_all(&dir)?;
+    assert!(staged_inspection_dir(&exe).is_none());
+    let db = crate::store::Store::open(&dir)?;
+    assert_eq!(staged_inspection_dir(&exe), Some(dir.clone()));
+    assert!(staged_inspection_dir(&root.path().join("DeskTwill.exe")).is_none());
+    drop(db);
+    Ok(())
+}
+
 pub fn run() {
-    let path = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| crate::store::profile_dir(&dir));
+    let path = inspection_dir().cloned().or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| crate::store::profile_dir(&dir))
+    });
     launch(
         Services {
             capture: capture::freeze,
@@ -120,6 +163,45 @@ fn title(text: &'static str) -> Option<TitlebarOptions> {
 const MAIN_WIDTH: u32 = 880;
 const MAIN_HEIGHT: u32 = 580;
 
+fn launcher_bounds(work: Rect, dpi: u32) -> Bounds<gpui::Pixels> {
+    let scale = dpi as f32 / 96.;
+    let fit = |available: i32, wanted: u32| {
+        (available as f32 / scale - 16.)
+            .floor()
+            .clamp(1., wanted as f32)
+    };
+    let width = fit(work.width(), MAIN_WIDTH);
+    let height = fit(work.height(), MAIN_HEIGHT);
+    Bounds::new(
+        gpui::point(
+            px(((work.x + work.right) as f32 / scale - width) * 0.5),
+            px(((work.y + work.bottom) as f32 / scale - height) * 0.5),
+        ),
+        size(px(width), px(height)),
+    )
+}
+
+#[test]
+fn launcher_fits_the_primary_work_area_at_high_scale() {
+    for (work, dpi) in [
+        (Rect::new(48, 0, 1366, 720), 120),
+        (Rect::new(0, 80, 1920, 1080), 192),
+        (Rect::new(0, 0, 1280, 1024), 192),
+    ] {
+        let b = launcher_bounds(work, dpi);
+        let scale = dpi as f32 / 96.;
+        assert!(b.left() >= px(work.x as f32 / scale) && b.top() >= px(work.y as f32 / scale));
+        assert!(
+            b.right() <= px(work.right as f32 / scale)
+                && b.bottom() <= px(work.bottom as f32 / scale)
+        );
+    }
+    assert_eq!(
+        launcher_bounds(Rect::new(0, 0, 1920, 1040), 96).size,
+        size(px(880.), px(580.))
+    );
+}
+
 fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     native::init();
     if desktop::existing(startup()) {
@@ -127,6 +209,7 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     }
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        cx.bind_keys([overlay::loupe_binding()]);
         theme::Theme::init(cx, data_dir.as_ref().map(|dir| dir.join("theme.txt")));
         let foreground_check = desktop::foreground_check();
         let mut prefs = data_dir
@@ -142,17 +225,27 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         // Login is always silent. Any outstanding consent stays pending until
         // the first explicit activation, including a shortcut from the tray.
         let hidden = startup();
-        let (key, events) = crate::hotkey::Hotkey::register(&prefs.keys[0], desktop::isolated());
+        let (key, events) = crate::hotkey::Hotkey::register(
+            launcher::plugins::CAPTURE
+                .enabled(&prefs)
+                .then_some(prefs.keys[0].as_str()),
+            desktop::isolated(),
+        );
         #[cfg(test)]
         smoke::HOTKEY_THREAD.store(key.message_thread(), std::sync::atomic::Ordering::SeqCst);
-        let open = cx.open_window(
-            WindowOptions {
-                titlebar: title("DeskTwill"),
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+        let main_bounds = native::primary_workspace()
+            .map(|(r, dpi)| launcher_bounds(r, dpi))
+            .unwrap_or_else(|| {
+                Bounds::centered(
                     None,
                     size(px(MAIN_WIDTH as f32), px(MAIN_HEIGHT as f32)),
                     cx,
-                ))),
+                )
+            });
+        let open = cx.open_window(
+            WindowOptions {
+                titlebar: title("DeskTwill"),
+                window_bounds: Some(WindowBounds::Windowed(main_bounds)),
                 show: !hidden && !foreground_check,
                 focus: !hidden && !foreground_check,
                 is_resizable: false,

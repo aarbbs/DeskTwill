@@ -1,4 +1,4 @@
-//! Spacing is applied to the font's shaped glyphs, never to the editable string.
+//! Keep native glyph positions and UTF-8 indices. Only tabs require extra advance.
 use super::LINE;
 use gpui::{
     App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, HighlightStyle,
@@ -9,10 +9,7 @@ use icu_segmenter::LineSegmenter;
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-// Leave room at both clip edges for the whole caret. The pen starts just to
-// the right of the insertion point, including on soft-wrapped rows.
-const EDGE: f32 = 2.;
-const PEN: f32 = 1.;
+const EDGE: f32 = 1.;
 
 fn row_start(line: &WrappedLine, row: usize) -> Option<&gpui::ShapedGlyph> {
     let wrap = line.wrap_boundaries.get(row.checked_sub(1)?)?;
@@ -48,7 +45,7 @@ fn nearest_stop(line: &WrappedLine, pos: Point<Pixels>) -> usize {
     }
 }
 
-fn space_line(line: &mut WrappedLine, width: Pixels) {
+fn layout_line(line: &mut WrappedLine, width: Pixels) {
     let source = &line.unwrapped_layout;
     // Keep GPUI's native visual order and wrapping for bidirectional text.
     if line.text.is_empty()
@@ -61,48 +58,41 @@ fn space_line(line: &mut WrappedLine, width: Pixels) {
         return;
     }
 
-    // A grapheme can contain several glyphs, even across fallback font runs.
-    // Move them together and retain their original UTF-8 indices.
-    let mut clusters = line.text.grapheme_indices(true).peekable();
-    let mut offset = px(0.);
-    let mut gap = px(0.);
-    let mut runs = source.runs.clone();
-    for run in &mut runs {
-        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
-        for glyph in &mut glyphs {
-            if let Some((_, mut cluster)) = clusters.next_if(|(i, _)| *i <= glyph.index) {
-                // A ligature may have consumed multiple graphemes.
-                while let Some((_, next)) = clusters.next_if(|(i, _)| *i <= glyph.index) {
-                    cluster = next;
+    let unwrapped_layout = if line.text.contains('\t') {
+        let mut offset = px(0.);
+        let mut runs = source.runs.clone();
+        let mut tabs = line.text.match_indices('\t').map(|(i, _)| i).peekable();
+        for run in &mut runs {
+            let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+            for glyph in &mut glyphs {
+                while tabs.next_if(|i| *i < glyph.index).is_some() {
+                    offset += source.font_size;
                 }
-                offset += gap;
-                gap = px(crate::fonts::letter_spacing(
-                    cluster,
-                    source.font_size.into(),
-                ));
-                // Reserve the extra half pixel for the wider editing caret at
-                // every stop. Never move the text when the caret moves or blinks.
-                if gap > px(0.) {
-                    gap += px(0.5);
-                }
+                glyph.position.x += offset;
             }
-            glyph.position.x += offset;
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
         }
-        run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
-    }
-    let mut spaced = WrappedLineLayout {
-        unwrapped_layout: Arc::new(LineLayout {
+        offset += source.font_size * tabs.count();
+        Arc::new(LineLayout {
             runs,
-            width: source.width + offset + gap,
+            width: source.width + offset,
             ..**source
-        }),
+        })
+    } else {
+        if source.width <= width {
+            return;
+        }
+        source.clone()
+    };
+    let mut wrapped = WrappedLineLayout {
+        unwrapped_layout,
         wrap_width: Some(width),
         ..Default::default()
     };
-    if spaced.unwrapped_layout.width > width {
-        wrap(&line.text, &mut spaced, width);
+    if wrapped.unwrapped_layout.width > width {
+        wrap(&line.text, &mut wrapped, width);
     }
-    **line = Arc::new(spaced);
+    **line = Arc::new(wrapped);
 }
 
 // Use GPUI's ICU line breaking rules with the adjusted advances. Never break
@@ -189,20 +179,29 @@ impl FieldLayout {
             return state.size;
         }
         let inner = (width - px(EDGE * 2.)).max(px(1.));
+        // Shape a tab as a blank glyph so a font without a Tab glyph cannot
+        // display a missing-character box. Both are one byte in UTF-8.
+        let tabs = content.text.contains('\t');
+        let display = if tabs {
+            SharedString::from(content.text.replace('\t', " "))
+        } else {
+            content.text.clone()
+        };
         let mut lines = w
             .text_system()
-            .shape_text(
-                content.text.clone(),
-                content.font_size,
-                &content.runs,
-                Some(inner),
-                None,
-            )
+            .shape_text(display, content.font_size, &content.runs, Some(inner), None)
             .unwrap_or_default()
             .into_vec();
+        if tabs {
+            for (line, text) in lines.iter_mut().zip(content.text.split('\n')) {
+                if text.contains('\t') && text.len() == line.text.len() {
+                    line.text = SharedString::new(text);
+                }
+            }
+        }
         let mut height = px(0.);
         for line in &mut lines {
-            space_line(line, inner);
+            layout_line(line, inner);
             height += line.size(px(LINE)).height;
         }
         state.lines = lines;
@@ -336,8 +335,7 @@ impl Element for FieldText {
             let height = line.size(px(LINE)).height;
             if origin.y + height > clip.top() {
                 let _ = line.paint_background(origin, px(LINE), TextAlign::Left, None, w, cx);
-                let pen = origin + point(px(PEN), px(0.));
-                let _ = line.paint(pen, px(LINE), TextAlign::Left, None, w, cx);
+                let _ = line.paint(origin, px(LINE), TextAlign::Left, None, w, cx);
             }
             origin.y += height;
         }
@@ -350,7 +348,39 @@ mod tests {
     use gpui::{FontId, GlyphId, ShapedGlyph, ShapedRun};
 
     #[test]
-    fn spacing_moves_combining_marks_with_the_base_and_reflows_whole_clusters() {
+    fn tab_advances_without_extra_caret_stops() {
+        let mut line = WrappedLine::default();
+        line.text = "A\tB".into();
+        let glyphs = [(0, 0.), (1, 10.), (2, 14.)]
+            .into_iter()
+            .map(|(index, x)| ShapedGlyph {
+                id: GlyphId(1),
+                index,
+                position: point(px(x), px(0.)),
+                is_emoji: false,
+            })
+            .collect();
+        *line = Arc::new(WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                runs: vec![ShapedRun {
+                    font_id: FontId(0),
+                    glyphs,
+                }],
+                font_size: px(15.),
+                width: px(24.),
+                len: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        layout_line(&mut line, px(200.));
+        let stops = &line.runs()[0].glyphs;
+        assert_eq!(stops[2].index, 2);
+        assert_eq!(stops[2].position.x - stops[1].position.x, px(19.));
+    }
+
+    #[test]
+    fn native_spacing_keeps_combining_marks_and_reflows_whole_clusters() {
         let mut line = WrappedLine::default();
         line.text = "中e\u{301}文".into();
         let glyphs = [(0, 0.), (3, 15.), (4, 19.), (6, 23.)]
@@ -375,13 +405,13 @@ mod tests {
             }),
             ..Default::default()
         });
-        space_line(&mut line, px(24.));
+        layout_line(&mut line, px(22.));
         let glyphs = &line.runs()[0].glyphs;
-        assert_eq!(glyphs[1].position.x, px(17.));
-        assert_eq!(glyphs[2].position.x, px(21.));
-        assert_eq!(glyphs[3].position.x, px(26.5));
-        assert_eq!(line.unwrapped_layout.width, px(43.5));
-        assert_eq!(nearest_stop(&line, point(px(4.), px(30.))), 3);
+        assert_eq!(glyphs[1].position.x, px(15.));
+        assert_eq!(glyphs[2].position.x, px(19.));
+        assert_eq!(glyphs[3].position.x, px(23.));
+        assert_eq!(line.unwrapped_layout.width, px(38.));
+        assert_eq!(nearest_stop(&line, point(px(3.), px(30.))), 3);
         assert_eq!(nearest_stop(&line, point(px(6.), px(30.))), 6);
         assert_eq!(
             line.wrap_boundaries

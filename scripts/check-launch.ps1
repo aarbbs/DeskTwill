@@ -86,7 +86,7 @@ $info=Get-Item -LiteralPath $exe
 $info.VersionInfo.FileVersion
 $info.Length
 $hash=(Get-FileHash -LiteralPath $exe).Hash
-if ($info.VersionInfo.FileVersion -ne '0.7.0'){throw 'unexpected version'}
+if ($info.VersionInfo.FileVersion -ne '0.8.0'){throw 'unexpected version'}
 if ($info.VersionInfo.ProductName -cne 'DeskTwill' -or $info.VersionInfo.FileDescription -cne 'DeskTwill') {
     throw 'unexpected product name or file description'
 }

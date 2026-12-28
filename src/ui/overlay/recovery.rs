@@ -116,7 +116,7 @@ impl Overlay {
         r: Rect,
         bar: &Bar,
         cx: &Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<(Div, gpui::Bounds<f32>)> {
         if self.mode != Mode::Shot || self.busy || self.editor.writing().is_some() {
             return None;
         }
@@ -124,23 +124,23 @@ impl Overlay {
         let (title, detail, warning) = if scene.blocked(r) {
             (
                 if scene.covered(r) {
-                    "此区域不允许截图"
+                    "此区域无法截图"
                 } else {
-                    "部分受限，只会导出斜纹外的内容"
+                    "部分区域受限，斜纹会保留在图片中"
                 },
-                "在原应用临时允许后再按截图快捷键，截完恢复",
+                if scene.covered(r) {
+                    "请调整选区，或使用原应用的导出功能"
+                } else {
+                    "请核对斜纹范围，或调整选区后再导出"
+                },
                 true,
             )
         } else if self.attempted == Some(r) {
-            (
-                "合成截图未成功，已保留原图",
-                "若应用限制截图，可临时允许，截完请恢复",
-                true,
-            )
+            ("刷新失败，仍为原图", "请核对内容，或按 F5 再次刷新", true)
         } else if self.resumed {
             (
                 "已重新截图，请核对选区",
-                "若临时允许了截图，请记得恢复保护",
+                "核对画面和标注位置后再导出",
                 false,
             )
         } else if self.composed_at(r) {
@@ -183,7 +183,7 @@ impl Overlay {
         .min_by_key(|y| i32::from(*y < m.y(r.bottom) && *y + height > m.y(r.y)))?;
         let p = palette(cx);
         let tint = if warning { p.warning } else { p.success };
-        Some(
+        Some((
             at(x, y, width, height)
                 .flex()
                 .items_center()
@@ -237,6 +237,7 @@ impl Overlay {
                             .child("返回调整"),
                     )
                 }),
-        )
+            gpui::Bounds::new(gpui::point(x, y), gpui::size(width, height)),
+        ))
     }
 }

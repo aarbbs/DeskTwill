@@ -6,11 +6,11 @@ use anyhow::Result;
 #[derive(Clone, Copy)]
 pub(super) struct Consent {
     // Bump the scope when the requested access changes.
-    pub scope: &'static str,
-    pub title: &'static str,
-    pub detail: &'static str,
-    pub current: fn(&Library) -> bool,
-    pub apply: fn(&mut Library, bool, &mut Context<Launcher>) -> Result<()>,
+    pub(super) scope: &'static str,
+    pub(super) title: &'static str,
+    pub(super) detail: &'static str,
+    pub(super) current: fn(&Library) -> bool,
+    pub(super) apply: fn(&mut Library, bool, &mut Context<Launcher>) -> Result<()>,
 }
 pub(super) const HISTORY: Consent = Consent {
     scope: "desktwill.clipboard/read.v1",
@@ -21,41 +21,52 @@ pub(super) const HISTORY: Consent = Consent {
 };
 
 pub(super) struct Change {
-    pub published: &'static str,
-    pub added: bool,
-    pub summary: &'static str,
+    pub(super) published: &'static str,
+    pub(super) added: bool,
+    pub(super) summary: &'static str,
 }
 
-pub(super) struct Plugin {
-    pub id: &'static str,
-    pub version: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub change: Option<Change>,
-    pub icon: Icon,
-    pub section: Section,
-    default_enabled: bool,
-    pub shortcut: Option<(usize, Command)>,
-    pub consent: Option<Consent>,
+pub(in crate::ui) struct Plugin {
+    pub(super) id: &'static str,
+    pub(super) version: &'static str,
+    pub(super) title: &'static str,
+    pub(super) description: &'static str,
+    pub(super) change: Option<Change>,
+    pub(super) icon: Icon,
+    pub(super) section: Section,
+    pub(super) shortcut: Option<(usize, Command)>,
+    pub(super) consent: Option<Consent>,
     load: fn(&mut Library, &mut Context<Launcher>) -> Result<()>,
 }
 impl Plugin {
-    pub fn colors(&self, p: &Palette) -> (u32, u32) {
-        match self.section {
-            Section::Notes => (p.warning, p.warning_bg),
-            Section::History => (p.success, p.success_bg),
-            _ => (p.accent, p.stage),
-        }
+    pub(super) fn colors(&self, p: &Palette) -> (u32, u32) {
+        (p.muted, p.base)
     }
 
-    pub fn enabled(&self, prefs: &Options) -> bool {
-        prefs
-            .plugins
-            .get(self.id)
-            .copied()
-            .unwrap_or(self.default_enabled)
+    pub(super) fn remember(&self, db: &crate::store::Store) -> Result<()> {
+        if let Some(change) = &self.change {
+            db.remember_release(self.id, self.version, change.published, change.summary)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::ui) fn enabled(&self, prefs: &Options) -> bool {
+        prefs.plugins.get(self.id) == Some(&true)
     }
 }
+
+pub(in crate::ui) static CAPTURE: Plugin = Plugin {
+    id: "capture",
+    version: "1.0.0",
+    title: "截图",
+    description: "截取窗口或选区，支持滚动长图、录屏和提取文字。",
+    change: None,
+    icon: Icon::Capture,
+    section: Section::Capture,
+    shortcut: None,
+    consent: None,
+    load: |_, _| Ok(()),
+};
 pub(super) static NOTES: Plugin = Plugin {
     id: "notes",
     version: "1.0.0",
@@ -64,24 +75,22 @@ pub(super) static NOTES: Plugin = Plugin {
     change: None,
     icon: Icon::Note,
     section: Section::Notes,
-    default_enabled: true,
     shortcut: Some((5, Command::New)),
     consent: None,
     load: |_, _| Ok(()),
 };
 pub(super) static CLIPS: Plugin = Plugin {
     id: "clipboard",
-    version: "1.1.0",
+    version: "1.2.0",
     title: "剪贴板",
     description: "查找并复用复制过的文字和图片。记录内容需单独授权。",
     change: Some(Change {
-        published: "2026-12-28",
+        published: "2026-12-29",
         added: false,
-        summary: "重复复制时将原记录移到最前，也可以只复制选中的文字。",
+        summary: "文字和图片分别设置保留条数，历史记录不再设置空间上限。",
     }),
     icon: Icon::History,
     section: Section::History,
-    default_enabled: true,
     shortcut: Some((4, Command::Go(Section::History))),
     consent: Some(HISTORY),
     load: |library, cx| {
@@ -91,24 +100,12 @@ pub(super) static CLIPS: Plugin = Plugin {
         Ok(())
     },
 };
-pub(super) static COUNTER: Plugin = Plugin {
-    id: "text-count",
-    version: "1.0.0",
-    title: "字数统计",
-    description: "输入或粘贴文本，实时统计字符、行数和 UTF-8 字节数。",
-    change: Some(Change {
-        published: "2026-12-28",
-        added: true,
-        summary: "实时统计字符、非空白字符、行数和 UTF-8 字节数。",
-    }),
-    icon: Icon::Text,
-    section: Section::Counter,
-    default_enabled: false,
-    shortcut: None,
-    consent: None,
-    load: |_, _| Ok(()),
-};
-pub(super) const CATALOG: [&Plugin; 3] = [&NOTES, &CLIPS, &COUNTER];
+// The catalog order is also the initial home and sidebar order.
+pub(super) const CATALOG: [&Plugin; 3] = [&CAPTURE, &NOTES, &CLIPS];
+
+pub(in crate::ui) fn defaults() -> std::collections::BTreeMap<String, bool> {
+    CATALOG.into_iter().map(|p| (p.id.into(), true)).collect()
+}
 
 pub(super) fn active(prefs: &Options) -> impl Iterator<Item = &'static Plugin> {
     CATALOG.into_iter().filter(|p| p.enabled(prefs))
@@ -119,7 +116,13 @@ pub(super) fn load(
     prefs: &Options,
     cx: &mut Context<Launcher>,
 ) -> Result<()> {
-    for plugin in active(prefs) {
+    for plugin in CATALOG {
+        if prefs.plugins.contains_key(plugin.id) {
+            plugin.remember(library.database()?)?;
+        }
+        if !plugin.enabled(prefs) {
+            continue;
+        }
         // The legacy v1 checkbox was already an explicit grant. Any new
         // scope needs its own review before its service may be started.
         if plugin.consent.is_none_or(|c| {
@@ -142,7 +145,7 @@ mod tests {
     #[test]
     fn loading_views_never_implies_read_access() {
         let mut p = Options::default();
-        assert!(NOTES.enabled(&p) && CLIPS.enabled(&p) && !COUNTER.enabled(&p));
+        assert!(NOTES.enabled(&p) && CLIPS.enabled(&p) && CAPTURE.enabled(&p));
         assert!(NOTES.consent.is_none());
         assert_eq!(pending(&p).unwrap().scope, HISTORY.scope);
         p.reviewed.push(HISTORY.scope.to_owned());
@@ -150,20 +153,41 @@ mod tests {
         assert_ne!(NOTES.shortcut.unwrap().0, CLIPS.shortcut.unwrap().0);
     }
     #[test]
+    fn migrate_overrides_and_allow_uninstalling_every_plugin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::store::Store::open(dir.path())?;
+        let fresh = Options::load(&db)?;
+        assert_eq!(
+            active(&fresh).map(|p| p.id).collect::<Vec<_>>(),
+            ["capture", "notes", "clipboard"]
+        );
+        db.put("desktop.v1", r#"{"plugins":{"notes":false}}"#)?;
+        let mut p = Options::load(&db)?;
+        assert!(!NOTES.enabled(&p) && CLIPS.enabled(&p) && CAPTURE.enabled(&p));
+        assert!(p.plugins.contains_key(NOTES.id));
+        CLIPS.remember(&db)?;
+        CLIPS.remember(&db)?;
+        assert_eq!(db.plugin_history("clipboard")?.len(), 1);
+        p.plugins.clear();
+        p.save(&db)?;
+        let empty = Options::load(&db)?;
+        assert!(empty.plugins.is_empty() && pending(&empty).is_none());
+        Ok(())
+    }
+    #[test]
     fn plugin_choices_survive_restart_without_granting_access() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::store::Store::open(dir.path())?;
         db.put("desktop.v1", r#"{"onboarded":true}"#)?;
         let mut prefs = Options::load(&db)?;
-        assert_eq!(active(&prefs).count(), 2);
+        assert_eq!(active(&prefs).count(), 3);
         prefs.plugins.insert(CLIPS.id.into(), false);
-        prefs.plugins.insert(COUNTER.id.into(), true);
         prefs.save(&db)?;
         let mut prefs = Options::load(&db)?;
         assert!(pending(&prefs).is_none());
         assert_eq!(
             active(&prefs).map(|p| p.id).collect::<Vec<_>>(),
-            [NOTES.id, COUNTER.id]
+            [CAPTURE.id, NOTES.id]
         );
         prefs.plugins.insert(CLIPS.id.into(), true);
         assert_eq!(pending(&prefs).unwrap().scope, HISTORY.scope);

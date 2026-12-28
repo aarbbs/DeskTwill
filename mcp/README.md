@@ -6,14 +6,14 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.ps1 -Mcp
 ```
 
-脚本验证 MCP 握手、首次引导、首页工具与插件联动、主窗口内的设置与返回、插件市场与插件快捷键、快捷键速查表、拖选、方向键微调、六个标注快捷键、PNG 预览和滚动截图控制条，再逐层退出并检查正式版文件哈希。退出码为零表示这条链路通过。原版 GPUI 的回归测试仍用根目录的 `build.ps1 -Smoke`。
+脚本验证 MCP 握手、首次引导、首页初始焦点与搜索、侧栏排序和边距、主设置和插件设置分离、截图卸载与重装、插件市场与插件快捷键、快捷键速查表、拖选、方向键微调、六个标注快捷键、PNG 预览和滚动截图控制条，再逐层退出并检查正式版文件哈希。退出码为零表示这条链路通过。原版 GPUI 的回归测试仍用根目录的 `build.ps1 -Smoke`。
 
 ## 在 Codex 中调试
 
 [项目配置](../.codex/config.toml) 注册了 `desktwill_gpui`。在信任此项目且已重新加载配置的 Codex 会话中，从仓库根目录使用。可用 `codex mcp get desktwill_gpui` 查看配置。其他 stdio 客户端可以用相同的启动参数，工作目录设为仓库根目录。
 
 1. 调用 `list_apps`。首次调用工具时才构建并打开测试程序。主窗口名为 `launcher`。
-2. 调用 `get_ui_tree` 读取当前控件。初次打开时向 `click_element` 传入 `{"id":"确认并开始"}` 以接受默认关闭选项。等待 `capture` 控件出现，再传入 `{"id":"capture"}` 打开合成场景。
+2. 调用 `get_ui_tree` 读取当前控件。初次打开时向 `click_element` 传入 `{"id":"确认并开始"}` 以接受默认关闭选项。在首页点击 `{"id":"截图"}`，等待 `capture` 控件出现，再传入 `{"id":"capture"}` 打开合成场景。
 3. 每次打开或关闭窗口后重新调用 `list_apps`。使用 `select_app` 传入新窗口的 `target_id`。选区窗口名为 `overlay`，滚动截图和录屏控制条名为 `panel`。父窗口隐藏时仍可被发现。
 4. 向 `pointer_drag` 传入 `{"from_x":40,"from_y":90,"to_x":280,"to_y":185,"steps":5}`，再读取标注工具栏。坐标是相对所选窗口的逻辑像素。
 5. 要看界面，先调用 `list_app_commands`，再向 `execute_app_command` 传入 `{"name":"render_preview","arguments":{}}`。返回值中的 `result.output.path` 指向 `.local/mcp-artifacts/` 下的 PNG。它只渲染当前 GPUI 场景，不含系统窗口边框、原生对话框或其他窗口。后台桌面上的 Windows.Graphics.Capture 可能返回 0×0，不能据此认定系统取帧测试通过。

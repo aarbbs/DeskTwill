@@ -2,7 +2,7 @@
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub const MAX_BYTES: usize = 16_384;
+pub const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Default, Clone)]
 struct State {
@@ -45,6 +45,9 @@ impl Buffer {
     }
     pub fn value(&self) -> &str {
         &self.state.body
+    }
+    pub fn characters(&self) -> usize {
+        self.value().graphemes(true).count()
     }
     pub fn cursor(&self) -> usize {
         self.state.cursor
@@ -105,6 +108,29 @@ impl Buffer {
         self.past.push(state);
         self.future.clear();
     }
+    // An interactive edit is atomic. In particular a rejected IME commit must
+    // restore the selection that existed before composition began.
+    pub fn try_edit(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        selected: Option<Range<usize>>,
+    ) -> Result<(), &'static str> {
+        let target = range
+            .clone()
+            .map(|r| self.bytes(r))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        let free = MAX_BYTES.saturating_sub(self.value().len() - target.len());
+        if text.len() > free && (text.len() > free * 2 || text.replace("\r\n", "\n").len() > free) {
+            self.clear_mark(true);
+            return Err("超出 64 KiB，本次输入未写入，请删减或分段输入");
+        }
+        self.replace(range, text, mark, selected);
+        Ok(())
+    }
+
     pub fn replace(
         &mut self,
         range: Option<Range<usize>>,
@@ -116,13 +142,10 @@ impl Buffer {
             .map(|r| self.bytes(r))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        let mut text = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ");
-        text.retain(|ch| !ch.is_control() || ch == '\n');
-        let free = MAX_BYTES.saturating_sub(self.value().len() - target.len());
-        text.truncate(text.floor_char_boundary(free));
+        let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'));
+        // Interactive edits are checked atomically by try_edit. Never truncate
+        // existing text when loading a document into the editor.
         let start = target.start;
         let end = start + text.len();
         let previous = self.before_ime.take().unwrap_or_else(|| self.state.clone());
@@ -206,4 +229,31 @@ mod tests {
         b.replace(None, "第三行", false, None);
         assert!(!b.can_history(true));
     }
+}
+
+#[test]
+fn plugin_input_distinguishes_tabs_and_spaces() {
+    let mut b = Buffer::default();
+    b.replace(None, "A\tB\r\nA    B", false, None);
+    assert_eq!(b.value(), "A\tB\nA    B");
+    assert_eq!(b.value().lines().next().unwrap().len(), 3);
+}
+
+#[test]
+fn over_limit_never_replaces_a_selection_or_leaves_partial_ime() {
+    let mut b = Buffer::default();
+    b.try_edit(None, &"x".repeat(MAX_BYTES), false, None)
+        .unwrap();
+    assert!(b.try_edit(None, "字", false, None).is_err());
+    b.select(0..1);
+    b.try_edit(None, "z", true, None).unwrap();
+    assert!(b.try_edit(None, "字", false, None).is_err());
+    assert_eq!(b.value(), "x".repeat(MAX_BYTES));
+    assert!(b.marked.is_none());
+    b.select(0..3);
+    b.try_edit(None, "字", false, None).unwrap();
+    assert_eq!(b.value().len(), MAX_BYTES);
+    b.select(0..MAX_BYTES);
+    b.try_edit(None, "e\u{301}👩‍🔧", false, None).unwrap();
+    assert_eq!(b.characters(), 2);
 }

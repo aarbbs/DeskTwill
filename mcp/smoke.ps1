@@ -26,7 +26,7 @@ function Invoke-DeskTwillRpc([string]$Method, [hashtable]$Params) {
         $reply = ConvertFrom-Json $read.Result
     } while ($reply.id -ne $script:seq)
     if ($reply.error) { throw $reply.error.message }
-    if ($reply.result.isError) { throw "$($Params.name) failed: $($reply.result.content.text)" }
+    if ($reply.result.isError) { throw "$($Params.name) $($Params.arguments.query) failed: $($reply.result.content.text)" }
     $reply.result
 }
 function Invoke-DeskTwillTool([string]$Name, [hashtable]$Arguments = @{}) {
@@ -63,76 +63,155 @@ try {
     $launcher = Wait-DeskTwillWindow 'launcher' $true
     Invoke-DeskTwillTool 'wait_for_element' @{ query = '确认并开始'; timeout_ms = 5000 } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '确认并开始' } | Out-Null
-    Invoke-DeskTwillTool 'wait_for_element' @{ query = '开始截图'; timeout_ms = 5000 } | Out-Null
-    $tree = Invoke-DeskTwillTool 'get_ui_tree'
-    $nodes = $tree.nodes.PSObject.Properties.Value
-    $capture = $nodes | Where-Object { $_.id -eq 'capture' }
-    if (-not $capture.bounds -or -not $capture.state.enabled) {
-        throw "Missing capture control in $($nodes.id -join ', ')"
-    }
-    "Launcher PID $($launcher.pid), $($nodes.Count) nodes, capture control enabled"
+    Invoke-DeskTwillTool 'wait_for_element' @{ query = '搜索插件'; timeout_ms = 5000 } | Out-Null
+    $homeNodes = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $homeNodes.'首页'.state.selected -or $homeNodes.'全部工具' -or $homeNodes.capture -or -not $homeNodes.'截图' -or
+        -not $homeNodes.'home-capture' -or -not $homeNodes.'tool-search' -or $homeNodes.'enter-destination' -or -not $homeNodes.'home-notes' -or -not $homeNodes.'home-clipboard') { throw 'Unexpected tools on home' }
+    if (-not $homeNodes.'便签' -or -not $homeNodes.'剪贴板' -or
+        $homeNodes.'截图'.bounds.y -ge $homeNodes.'便签'.bounds.y -or
+        $homeNodes.'便签'.bounds.y -ge $homeNodes.'剪贴板'.bounds.y) { throw 'Fresh sidebar must show capture, notes and clipboard in order' }
+    if (-not $homeNodes.'host-version' -or -not $homeNodes.'host-updates') { throw 'Missing host status bar' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'host-version' } | Out-Null
+    Invoke-DeskTwillTool 'wait_for_element' @{ query = '知道了'; timeout_ms = 3000 } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'z' } | Out-Null
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-clear') { throw 'Home accepted input before focus' }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-f' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'enter-destination') { throw 'Find shortcut did not activate home search' }
+    "Launcher PID $($launcher.pid), searchable plugins on home"
     Invoke-DeskTwillTool 'click_element' @{ id = 'settings' } | Out-Null
     Invoke-DeskTwillTool 'wait_for_element' @{ query = '常规'; timeout_ms = 5000 } | Out-Null
     $settings = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($settings.capture -or $settings.'返回工具' -or $settings.'返回截图' -or -not $settings.'常规') { throw 'Unexpected settings navigation' }
+    if ($settings.'home-notes' -or $settings.'返回工具' -or $settings.'返回截图' -or $settings.'快捷键' -or $settings.'截图与录屏' -or $settings.'内容与隐私' -or -not $settings.'常规') { throw 'Unexpected settings navigation' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '更新与关于' } | Out-Null
+    $about = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $about.'检查更新' -or -not $about.'自动检查更新' -or $about.'安装更新') { throw 'Host release controls missing or premature install offered' }
+    if (-not $about.'有新版本时发送通知' -or -not $about.'更新后显示更新内容' -or -not $about.'稳定版'.state.selected -or $settings.'网络代理') { throw 'Unexpected host update settings' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '查看本版本更新' } | Out-Null
+    Invoke-DeskTwillTool 'wait_for_element' @{ query = '知道了'; timeout_ms = 3000 } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '知道了' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '下载与代理' } | Out-Null
+    $network = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $network.'proxy-address' -or -not $network.'仅直连' -or -not $network.'仅指定代理' -or -not $network.'自动') { throw 'Missing proxy modes or editor' }
+    if (-not $network.'自动选择'.state.selected -or -not $network.'gh-proxy.com'.state.selected -or $network.'accelerator-prefix') { throw 'Unexpected default download route' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '自定义' } | Out-Null
+    $custom = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $custom.'proxy-address' -or -not $custom.'accelerator-prefix' -or -not $custom.'自定义'.state.selected) { throw "Missing custom prefix or proxy editor. Found $($custom.PSObject.Properties.Name -join ', ')" }
+    Invoke-DeskTwillTool 'click_element' @{ id = '仅 GitHub' } | Out-Null
+    $direct = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $direct.'仅 GitHub'.state.selected -or $direct.'accelerator-prefix' -or $direct.'gh-proxy.org') { throw 'GitHub only must omit the accelerator controls' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '常规' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
-    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.capture) { throw 'Escape did not return to capture' }
-    $homeNodes = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if (-not $homeNodes.'首页' -or -not $homeNodes.'home-notes' -or -not $homeNodes.'home-clipboard' -or $homeNodes.'home-text-count') { throw 'Unexpected tools on home' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'home-tools' } | Out-Null
-    $tools = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if (-not $tools.'全部工具'.state.selected -or -not $tools.'tool-notes' -or -not $tools.'tool-clipboard' -or $tools.'tool-text-count') { throw 'Unexpected enabled tool list' }
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'tool-search') { throw 'Escape did not return to home' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'tools-sidebar' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'sidebar-notes-下移' } | Out-Null
+    Start-Sleep -Milliseconds 300
     Invoke-DeskTwillTool 'click_element' @{ id = 'sidebar-notes-隐藏' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     $tools = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($tools.'便签' -or -not $tools.'tool-notes' -or -not $tools.'全部工具'.state.selected) { throw "Hiding a shortcut should preserve its tool. Found $($tools.PSObject.Properties.Name -join ', ')" }
+    if ($tools.'便签' -or -not $tools.'home-notes' -or -not $tools.'首页'.state.selected -or $tools.'pin-notes') { throw "Hiding a shortcut should preserve its tool without a pin. Found $($tools.PSObject.Properties.Name -join ', ')" }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-f' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'n' } | Out-Null
+    $tools = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($tools.'home-clipboard' -or -not $tools.'home-notes') { throw 'Home search should include hidden notes by ID' }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'z' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'enter' } | Out-Null
+    $empty = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $empty.'首页'.state.selected -or $empty.'home-notes' -or $empty.'home-clipboard' -or -not $empty.'home-clear') { throw 'Unexpected empty search results' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-clear' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-f' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'n' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
+    $cleared = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $cleared.'home-clipboard') { throw "Escape did not clear home search. Found $($cleared.PSObject.Properties.Name -join ', ')" }
     Invoke-DeskTwillTool 'click_element' @{ id = 'tools-sidebar' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'sidebar-notes-移到首位' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'sidebar-notes-取消隐藏' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'便签') { throw 'Missing restored shortcut' }
-    "All tools, sidebar reorder, hide and restore verified"
+    "Home cards and search, sidebar reorder, hide and restore verified"
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-plugin-news' } | Out-Null
     $news = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($news.'最近更新' -or -not $news.'全部'.state.selected -or -not $news.'history-text-count' -or -not $news.'history-clipboard') { throw 'Unexpected plugin filters or history links' }
+    if ($news.'market-auto' -or $news.'最近更新' -or -not $news.'全部'.state.selected -or -not $news.'history-clipboard') { throw 'Unexpected plugin filters or history links' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'history-clipboard' } | Out-Null
     $log = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $log.'history-back' -or $log.'market-update' -or -not $log.'open-clipboard' -or $log.'open-notes') { throw 'Unexpected plugin history' }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
-    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Read one plugin but cleared all announcements' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'home-plugin-news' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'history-text-count' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'history-back' } | Out-Null
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Read announcement remains visible' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'market-update' } | Out-Null
+    Invoke-DeskTwillTool 'wait_for_element' @{ query = '测试环境已禁用联网'; timeout_ms = 3000 } | Out-Null
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'market-update'.label -ne '刷新市场') { throw 'Isolated market refresh did not offer retry' }
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Plugin changes still unread' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes' -or $market.'字数统计') { throw 'Unexpected plugin catalog' }
+    if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes') { throw 'Unexpected plugin catalog' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-n' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if ($market.'便签' -or $market.'open-notes' -or -not $market.'toggle-notes') { throw 'Disabled notes plugin is still reachable' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'remove-capture' } | Out-Null
+    $uninstall = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $uninstall.'确认操作' -or -not $uninstall.'取消操作' -or -not $uninstall.'取消') {throw 'Uninstall did not present the standard confirmation'}
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'open-capture') {throw 'Cancel removed the plugin'}
+    Invoke-DeskTwillTool 'click_element' @{ id = 'remove-capture' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '确认操作' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'f2' } | Out-Null
+    $removed = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $removed.'install-capture' -or $removed.'open-capture' -or $removed.'截图') { throw 'Capture uninstall did not remove its entry points' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
+    $empty = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($empty.'home-notes' -or $empty.'home-clipboard' -or -not $empty.'home-enable' -or $empty.'截图' -or $empty.'home-capture') { throw 'No plugins enabled should leave a market action' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-enable' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-h' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if ($market.'剪贴板' -or $market.'open-clipboard' -or -not $market.'toggle-clipboard') { throw 'Disabled history plugin is still reachable' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'settings' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = '内容与隐私' } | Out-Null
-    $privacy = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($privacy.'记录剪贴板历史' -or -not $privacy.'清空历史') { throw 'History controls did not respect disabled plugin' }
-    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'alt-left' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'install-capture' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-text-count' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'home-text-count' } | Out-Null
-    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'clear-counter') { throw 'Counter did not open' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'open-clipboard' } | Out-Null
+    $clipPage = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($clipPage.'plugin-back'.bounds.x -gt 170 -or $clipPage.'plugin-settings'.bounds.x -lt 560) {throw 'Plugin navigation and actions not on opposite sides'}
+    Invoke-DeskTwillTool 'click_element' @{ id = 'plugin-settings' } | Out-Null
+    $privacy = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $privacy.'记录剪贴板历史' -or -not $privacy.'清空历史' -or $privacy.'截图与录屏' -or $privacy.'常规') { throw 'Clipboard preferences must be local to the plugin' }
+    Invoke-DeskTwillTool 'click_element' @{ id = '记录剪贴板历史' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'tab' } | Out-Null
+    $dialog = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $dialog.'取消操作'.state.focused -or -not $dialog.'记录与隐私' -or $dialog.'确认操作'.label -ne '开启记录') { throw 'Modal lost page context or failed to trap focus on cancel' }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift-tab' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'取消'.state.focused) {throw 'Reverse traversal escaped modal'}
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'确认操作') {throw 'Escape did not cancel plugin confirmation'}
+    "Host release controls, route choices, left-side back button and modal navigation verified"
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'alt-left' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'plugin-back' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '剪贴板' } | Out-Null
+    $initialPage = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $initialPage.'剪贴板'.state.selected) { throw 'Clipboard did not open' }
+    Invoke-DeskTwillTool 'hover_element' @{ id = '插件市场' } | Out-Null
+    # The reorder test moved notes below clipboard. Tab from the last tool reaches the market.
+    Invoke-DeskTwillTool 'focus_element' @{ id = '便签' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'tab' } | Out-Null
+    $focused = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $focused.'插件市场'.state.focused -or -not $focused.'剪贴板'.state.selected) { throw 'Tab should move focus without selecting another page' }
+    $marketRow = $focused.'插件市场'.bounds
+    if ($marketRow.x -lt 6 -or $marketRow.y + $marketRow.height -ge $focused.settings.bounds.y) { throw 'Missing inset or gap between sidebar hit areas' }
+    foreach ($id in '剪贴板', '插件市场') {
+        $row = $focused.$id.bounds
+        $initial = $initialPage.$id.bounds
+        if ($focused.$id.actions -notcontains 'hover' -or $row.x -ne $initial.x -or $row.y -ne $initial.y -or
+            $row.width -ne $initial.width -or $row.height -ne $initial.height) { throw "Unstable sidebar hover or focus for $id" }
+    }
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     "Plugin catalog, disabled shortcut and capture navigation verified"
+    Invoke-DeskTwillTool 'click_element' @{ id = '截图' } | Out-Null
+    $tools = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    $capture = $tools.capture
+    if (-not $tools.'截图'.state.selected -or $tools.'tool-search' -or -not $capture.bounds -or -not $capture.state.enabled) { throw 'Unexpected capture section' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'shortcuts' } | Out-Null
     $guide = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $guide.shortcuts.state.expanded -or $guide.capture) { throw 'Shortcut guide did not open' }
@@ -150,6 +229,11 @@ try {
     if ($toolbar.Count -le $nodes.Count) { throw 'Drag did not open the annotation toolbar' }
     "Drag selected an area, $($toolbar.Count) nodes with annotation tools"
     # The fixture's desktop begins at (50, 50). The drag ends over plain paper.
+    $hints = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($hints.'loupe-format'.label -ne 'Shift 切换 HEX / RGB' -or $hints.'loupe-copy'.label -ne 'Ctrl + C 复制颜色值' -or
+        $hints.'loupe-format'.bounds.y -le $hints.loupe.bounds.y -or $hints.'loupe-copy'.bounds.y -le $hints.'loupe-format'.bounds.y) {
+        throw 'Missing shortcut hints below the sampled color'
+    }
     foreach ($value in @('#FFFCF2', 'rgb(255, 252, 242)')) {
         $picker = (Invoke-DeskTwillTool 'get_ui_tree').nodes.loupe
         if ($picker.label -ne "X: 330, Y: 235  $value") { throw "Unexpected loupe: $($picker.label)" }
@@ -158,14 +242,17 @@ try {
         if ($copied.'loupe-feedback'.label -ne '已复制' -or $copied.loupe.label -ne $picker.label) {
             throw 'Color copy did not preserve the sampled value and selection'
         }
-        Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'f' } | Out-Null
+        Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift' } | Out-Null
     }
     'Physical coordinates, HEX/RGB switching and color copy feedback passed'
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.loupe.label -notmatch '#FFFCF2$') { throw 'A second Shift tap did not restore HEX' }
     $size = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'
     if ($size.label -ne '240 × 95 px') { throw "Unexpected drag size: $($size.label)" }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'down' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift-down' } | Out-Null
-    $moved = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'
+    $afterShift = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($afterShift.loupe.label -notmatch '#[0-9A-F]{6}$') { throw 'Shift+Arrow unexpectedly changed the color format' }
+    $moved = $afterShift.'selection-size'
     if ($moved.label -ne $size.label -or $moved.bounds.y -ne ($size.bounds.y + 11)) {
         throw 'Arrow and Shift+Arrow did not move by 1 and 10 pixels'
     }
@@ -187,6 +274,7 @@ try {
             throw "Shortcut failed for $($tool[1])"
         }
     }
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.loupe.label -notmatch '#[0-9A-F]{6}$') { throw 'Shift combinations should preserve color format' }
     'Shortcut guide, selection adjustment and all six annotation shortcuts passed'
     $commands = (Invoke-DeskTwillTool 'list_app_commands').commands
     if ($commands.name -notcontains 'render_preview') { throw 'Missing preview command' }
@@ -202,7 +290,17 @@ try {
     if ($panel.pid -ne $launcher.pid) { throw 'Unexpected panel owner' }
     Invoke-DeskTwillTool 'select_app' @{ target_id = $panel.target_id } | Out-Null
     if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'toggle-scroll') { throw 'No scroll controls' }
-    'Scroll panel attached to the same process'
+    # Exercise native Tab dispatch without moving focus to another application.
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'tab' } | Out-Null
+    $firstFocus = (Invoke-DeskTwillTool 'get_ui_tree').nodes.PSObject.Properties |
+        Where-Object { $_.Value.state.focused } | Select-Object -ExpandProperty Name
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'tab' } | Out-Null
+    $secondFocus = (Invoke-DeskTwillTool 'get_ui_tree').nodes.PSObject.Properties |
+        Where-Object { $_.Value.state.focused } | Select-Object -ExpandProperty Name
+    if (-not $firstFocus -or -not $secondFocus -or $firstFocus -eq $secondFocus) { throw "Scroll focus did not advance ($firstFocus, $secondFocus)" }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'shift-tab' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.$firstFocus.state.focused) { throw 'Reverse Tab did not restore scroll focus' }
+    'Scroll panel attached to the same process, Tab and Shift+Tab verified'
     Close-DeskTwillPopup 'panel'
     Invoke-DeskTwillTool 'select_app' @{ target_id = $overlay.target_id } | Out-Null
     Close-DeskTwillPopup 'overlay'

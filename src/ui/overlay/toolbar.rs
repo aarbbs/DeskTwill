@@ -266,7 +266,7 @@ impl Overlay {
                     .when(enabled, |s| {
                         s.on_click(cx.listener(move |this, _, w, cx| this.operate(control, w, cx)))
                     })
-                    .child(icon(glyph, if primary { 16. } else { 19. }, style.fg))
+                    .child(icon(glyph, 18., style.fg))
                     .when(primary, |s| {
                         s.font_weight(FontWeight::SEMIBOLD).child("复制")
                     })

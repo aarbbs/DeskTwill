@@ -9,6 +9,7 @@ use super::{
 };
 use anyhow::{Context as _, Result};
 use gpui::Stateful;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
@@ -22,6 +23,8 @@ enum Tab {
 #[derive(Default)]
 pub(super) struct Market {
     tab: Tab,
+    scroll: gpui::ScrollHandle,
+    bar: super::super::text_field::Scrollbar,
     pub(super) depot: Depot,
     history: Option<History>,
     busy: Option<String>,
@@ -38,7 +41,7 @@ struct History {
 // In either case the installed module keeps its own version and metadata.
 struct Card<'a> {
     id: &'a str,
-    name: &'a str,
+    name: String,
     description: &'a str,
     changes: &'a str,
     date: &'a str,
@@ -54,7 +57,7 @@ impl Card<'_> {
     fn visible(&self, tab: Tab) -> bool {
         match tab {
             Tab::All => true,
-            Tab::Installed => self.native.is_none() && self.enabled.is_some(),
+            Tab::Installed => self.enabled.is_some(),
             Tab::Updates => self.compatible && self.upgrade_from.is_some(),
             Tab::Enabled(value) => self.enabled == Some(value),
         }
@@ -68,6 +71,12 @@ impl Card<'_> {
 impl Market {
     fn blocked(&self, id: &str, action: Action) -> bool {
         self.busy.as_deref().is_some_and(|job| {
+            if job.is_empty()
+                && (plugins::CATALOG.iter().any(|p| p.id == id)
+                    || matches!(action, Action::Toggle(_) | Action::Remove))
+            {
+                return false;
+            }
             !matches!(action, Action::History) && (job == id || !matches!(action, Action::Open))
         })
     }
@@ -85,8 +94,31 @@ impl Market {
         }
     }
 
+    // Keep ordinals consistent across the market, home, rail and plugin views.
+    // A refresh must not rename an installed version until it is updated.
+    pub(super) fn duplicate_numbers(&self) -> BTreeMap<&str, usize> {
+        let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+        for (m, _) in self.depot.installed.values() {
+            groups.entry(&m.name).or_default().push(&m.id);
+        }
+        for (id, m) in &self.depot.catalog {
+            if !self.depot.installed.contains_key(id) {
+                groups.entry(&m.name).or_default().push(id);
+            }
+        }
+        let mut numbers = BTreeMap::new();
+        for (name, mut ids) in groups {
+            if ids.len() > 1 || plugins::CATALOG.iter().any(|p| p.title == name) {
+                ids.sort_unstable();
+                numbers.extend(ids.into_iter().enumerate().map(|(i, id)| (id, i + 1)));
+            }
+        }
+        numbers
+    }
+
     fn cards<'a>(&'a self, prefs: &Options) -> Vec<Card<'a>> {
         let mut cards = Vec::new();
+        let numbers = self.duplicate_numbers();
         for (id, available) in self.depot.catalog.iter().chain(
             self.depot
                 .installed
@@ -101,7 +133,7 @@ impl Market {
             };
             cards.push(Card {
                 id,
-                name: &m.name,
+                name: navigation::display_name(&m.name, numbers.get(id.as_str()).copied()),
                 version: m.version.to_string(),
                 date: &m.published,
                 description: &m.description,
@@ -119,12 +151,12 @@ impl Market {
         for p in plugins::CATALOG {
             cards.push(Card {
                 id: p.id,
-                name: p.title,
+                name: p.title.into(),
                 version: p.version.to_owned(),
                 date: p.change.as_ref().map_or("", |c| c.published),
                 description: p.description,
                 changes: p.change.as_ref().map_or("", |c| c.summary),
-                enabled: Some(p.enabled(prefs)),
+                enabled: prefs.plugins.get(p.id).copied(),
                 native: Some(p),
                 compatible: true,
                 added: p.change.as_ref().is_some_and(|c| c.added),
@@ -168,17 +200,15 @@ enum Action {
     Toggle(bool),
     Install,
     Remove,
-    Cancel,
 }
 
 impl Launcher {
     pub(super) fn enter_market(&mut self, cx: &mut Context<Self>) {
+        self.market.scroll.set_offset(Default::default());
         self.market.tab = Tab::All;
         self.market.history = None;
         self.market.confirm = None;
-        if self.prefs.refresh_market {
-            self.refresh_market(cx);
-        }
+        self.check_market(cx);
     }
 
     pub(super) fn show_plugin_changes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -232,6 +262,7 @@ impl Launcher {
     }
 
     fn select_market_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
+        self.market.scroll.set_offset(Default::default());
         self.market.tab = tab;
         self.market.confirm = None;
         self.market.history = None;
@@ -239,10 +270,25 @@ impl Launcher {
         cx.notify();
     }
 
-    fn refresh_market(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_market(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.manual_only
+            || desktop::isolated()
+            || (self.library.section == Section::Market && self.market.viewing_history())
+            || self.prompt.is_some()
+        {
+            return;
+        }
+        self.checks.detect_change(&self.prefs.network);
+        if self.checks.market.market_due() {
+            self.refresh_market(false, cx);
+        }
+    }
+
+    fn refresh_market(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.market.busy.is_some() {
             return;
         }
+        let net = self.prefs.network.clone();
         self.market.busy = Some(String::new());
         self.market.confirm = None;
         self.market.notice = None;
@@ -250,7 +296,7 @@ impl Launcher {
         cx.spawn(async move |view, cx| {
             let index = cx
                 .background_executor()
-                .spawn(async { Catalog::refresh() })
+                .spawn(async move { Catalog::refresh(&net) })
                 .await;
             let _ =
                 view.update(cx, |this, cx| {
@@ -258,10 +304,18 @@ impl Launcher {
                     let result = index.and_then(|catalog| {
                         this.market.depot.refresh(this.library.database()?, catalog)
                     });
-                    this.market.notice = Some(if result.is_ok() {
-                        ("已刷新插件目录", false)
-                    } else {
-                        ("刷新失败，仍可使用本地目录和已安装插件", true)
+                    this.checks.market.record(result.is_ok());
+                    this.checks.save(this.library.database().ok());
+                    this.market.notice = manual.then(|| match result {
+                        Ok(()) => ("已刷新插件目录", false),
+                        // Only show application messages, never raw response data or proxy details.
+                        Err(error) => (
+                            error
+                                .downcast_ref::<&'static str>()
+                                .copied()
+                                .unwrap_or("刷新失败，仍可使用本地目录和已安装插件"),
+                            true,
+                        ),
                     });
                     if this.market.history.as_ref().is_some_and(|h| {
                         !this.market.cards(&this.prefs).iter().any(|c| c.id == h.id)
@@ -286,10 +340,11 @@ impl Launcher {
         let installed_id = id.to_owned();
         self.market.busy = Some(id.to_owned());
         self.market.notice = None;
+        let net = self.prefs.network.clone();
         cx.spawn(async move |view, cx| {
             let verified = cx
                 .background_executor()
-                .spawn(async move { package.download() })
+                .spawn(async move { package.download(&net) })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 this.market.busy = None;
@@ -335,6 +390,9 @@ impl Launcher {
         }
         if let Some(p) = plugins::CATALOG.into_iter().find(|p| p.id == id) {
             self.library_command(Command::Go(p.section), w, cx);
+            if self.library.section == p.section {
+                self.library.return_to = origin;
+            }
         } else if let Some((m, true)) = self.market.depot.installed.get(id)
             && m.api == packages::API
         {
@@ -342,6 +400,57 @@ impl Launcher {
         }
     }
 
+    fn change_native(
+        &mut self,
+        plugin: &Plugin,
+        state: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut prefs = self.prefs.clone();
+        if state != Some(true)
+            && let Some(consent) = plugin.consent
+        {
+            (consent.apply)(&mut self.library, false, cx)?;
+        }
+        match state {
+            Some(active) => {
+                prefs.plugins.insert(plugin.id.into(), active);
+            }
+            None => {
+                prefs.plugins.remove(plugin.id);
+            }
+        }
+        self.apply_options(prefs, cx)?;
+        if state.is_none() {
+            self.library.unload(plugin.section);
+        }
+        Ok(())
+    }
+
+    pub(super) fn removal_confirmation(&self) -> prompts::Confirmation {
+        let name = self
+            .market
+            .cards(&self.prefs)
+            .into_iter()
+            .find(|c| self.market.confirm.as_deref() == Some(c.id))
+            .map(|c| c.name)
+            .unwrap_or_else(|| "此插件".into());
+        (
+            "卸载插件？".into(),
+            format!("「{name}」将从已安装列表中移除，相关功能将停止。本机数据和更新日志会保留。"),
+            "确认卸载".into(),
+            true,
+        )
+    }
+    pub(super) fn resolve_removal(&mut self, accept: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if accept
+            && let Some(id) = self.market.confirm.clone()
+            && self.market_action(&id, Action::Remove, w, cx).is_err()
+        {
+            self.market.notice = Some(("卸载失败，请检查本地数据目录", true));
+        }
+        self.market.confirm = None;
+    }
     fn market_action(
         &mut self,
         id: &str,
@@ -360,30 +469,39 @@ impl Launcher {
             Action::Open => self.open_entry(id, Section::Market, w, cx),
             Action::Toggle(enabled) => {
                 if let Some(plugin) = native {
-                    let mut prefs = self.prefs.clone();
-                    prefs.plugins.insert(plugin.id.into(), enabled);
-                    if !enabled && let Some(consent) = plugin.consent {
-                        (consent.apply)(&mut self.library, false, cx)?;
-                    }
-                    self.apply_options(prefs, cx)?;
-                    self.tray.set_plugins(
-                        plugins::NOTES.enabled(&self.prefs),
-                        plugins::CLIPS.enabled(&self.prefs),
-                    );
+                    self.change_native(plugin, Some(enabled), cx)?;
                 } else {
                     self.market
                         .depot
                         .enable(self.library.database()?, id, enabled)?;
                 }
             }
-            Action::Install => self.install_plugin(id, cx)?,
-            Action::Remove if confirm.as_deref() == Some(id) => {
-                self.market.depot.remove(self.library.database()?, id)?;
-                self.market.history = None;
-                self.market.notice = Some(("已卸载插件，更新日志保留在本机", false));
+            Action::Install => {
+                if let Some(plugin) = native {
+                    self.change_native(plugin, Some(true), cx)?;
+                    plugin.remember(self.library.database()?)?;
+                    if self.market.viewing_history() {
+                        self.show_history(id, cx)?;
+                    }
+                    self.mark_seen(id, cx);
+                    self.market.notice = Some(("安装成功，可以直接打开插件", false));
+                } else {
+                    self.install_plugin(id, cx)?;
+                }
             }
-            Action::Remove => self.market.confirm = Some(id.to_owned()),
-            Action::Cancel => {}
+            Action::Remove if confirm.as_deref() == Some(id) => {
+                if let Some(plugin) = native {
+                    self.change_native(plugin, None, cx)?;
+                } else {
+                    self.market.depot.remove(self.library.database()?, id)?;
+                }
+                self.market.history = None;
+                self.market.notice = Some(("已卸载插件，本机数据和更新日志已保留", false));
+            }
+            Action::Remove => {
+                self.market.confirm = Some(id.to_owned());
+                self.prompt = Some(Prompt::Confirm);
+            }
         }
         Ok(())
     }
@@ -403,7 +521,7 @@ impl Launcher {
             (Tab::Updates, "可更新"),
             (Tab::Installed, "已安装"),
             (Tab::Enabled(true), "已启用"),
-            (Tab::Enabled(false), "未启用"),
+            (Tab::Enabled(false), "已停用"),
         ] {
             let n = cards.iter().filter(|c| c.visible(filter)).count();
             let button = div()
@@ -436,6 +554,7 @@ impl Launcher {
             .flex()
             .flex_col()
             .gap(px(if compact { 10. } else { 12. }))
+            .track_scroll(&self.market.scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -445,7 +564,7 @@ impl Launcher {
                     .text_color(rgb(p.muted))
                     .child(match tab {
                         Tab::Updates => "暂无插件可更新",
-                        Tab::Installed => "尚未安装独立插件，点击「全部」查找工具",
+                        Tab::Installed => "尚未安装插件，点击「全部」查找工具",
                         Tab::Enabled(true) => "还没有启用插件",
                         Tab::Enabled(false) => "已启用所有本机工具",
                         Tab::All => "暂无插件",
@@ -457,9 +576,9 @@ impl Launcher {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .px(px(22.))
+            .px(px(PAGE_INSET))
             .pt(px(8.))
-            .pb(px(18.))
+            .pb(px(EDGE))
             .gap(px(12.))
             .child(
                 div()
@@ -469,134 +588,128 @@ impl Launcher {
                     .h(px(44.))
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(21.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(20.))
                             .line_height(px(30.))
                             .child("插件市场"),
                     )
                     .child(filters),
             )
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .mr(px(-14.))
+                    .pr(px(14.))
+                    .child(list)
+                    .child(self.market.bar.render(self.market.scroll.clone(), p)),
+            )
             .child(self.market_footer(cx))
     }
 
     fn market_footer(&self, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        let (message, error) = match self.market.busy.as_deref() {
+        let status = if self.prefs.manual_only && self.checks.market.failed() {
+            "刷新未完成，仍可使用本地目录  ·  仅手动联网".to_owned()
+        } else if self.checks.market.failed() {
+            format!(
+                "刷新未完成，仍可使用本地目录  ·  {}",
+                self.checks.market.status()
+            )
+        } else if self.checks.market.started() {
+            format!(
+                "{}  ·  {}",
+                if self.market.depot.offline {
+                    "本地目录"
+                } else {
+                    "插件目录"
+                },
+                self.checks.market.status()
+            )
+        } else if self.market.depot.offline {
+            "正在使用本地目录".to_owned()
+        } else {
+            "正在使用缓存目录".to_owned()
+        };
+        let (message, error): (&str, bool) = match self.market.busy.as_deref() {
             Some("") => ("正在刷新插件目录…", false),
             Some(HISTORY_JOB) => ("正在补齐更新日志…", false),
             Some(_) => ("正在校验插件包和版本日志…", false),
-            None => self.market.notice.unwrap_or((
-                if self.market.depot.offline {
-                    "当前为离线目录，刷新后获取最新插件"
-                } else {
-                    "已缓存在线目录，已安装插件可离线使用"
-                },
-                false,
-            )),
+            None => self
+                .market
+                .notice
+                .map_or((status.as_str(), false), |(m, e)| (m, e)),
         };
-        let auto = self.prefs.refresh_market;
-        let button = |label: &'static str, id: &'static str, style| {
-            div()
-                .id(id)
-                .aria_label(label)
-                .tab_index(3)
-                .button(style)
-                .rounded(px(8.))
-                .px(px(12.))
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
-        };
+        let can_refresh = self.market.busy.is_none();
         div()
             .flex_none()
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(12.))
+            .pt(px(14.))
+            .border_t_1()
+            .border_color(rgb(p.line))
             .text_size(px(13.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .h(px(52.))
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(if error { p.error } else { p.text }))
-                            .child(message),
-                    )
-                    .child(
-                        button("打开时刷新", "market-auto", p.quiet)
-                            .group("switch")
-                            .aria_toggled(auto.into())
-                            .child(prompts::toggle(auto, p))
-                            .child("打开时刷新")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                w.focus(&this.focus, cx);
-                                let mut prefs = this.prefs.clone();
-                                prefs.refresh_market = !auto;
-                                if this.apply_options(prefs, cx).is_err() {
-                                    this.market.notice = Some(("无法保存刷新偏好", true));
-                                } else if !auto {
-                                    this.refresh_market(cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        button(
-                            "刷新市场",
-                            "market-update",
-                            if self.market.busy.is_some() {
-                                p.disabled
-                            } else {
-                                p.selected
-                            },
-                        )
-                        .child(icon(Icon::Refresh, 15., p.accent))
-                        .child("刷新市场")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            w.focus(&this.focus, cx);
-                            this.refresh_market(cx);
-                        })),
-                    ),
+                    .id("market-status")
+                    .role(gpui::Role::Label)
+                    .aria_label(message.to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(if error { p.error } else { p.muted }))
+                    .child(message.to_owned()),
             )
             .child(
                 div()
+                    .id("market-update")
+                    .aria_label("刷新市场")
+                    .keyboard_button(p.available(p.selected, can_refresh), 3)
+                    .rounded(px(8.))
+                    .px(px(12.))
+                    .h(px(COMPACT))
                     .flex()
                     .items_center()
-                    .gap(px(7.))
-                    .text_color(rgb(p.muted))
-                    .child(icon(Icon::Shield, 16., p.muted))
-                    .child("独立插件仅处理你输入的文本。内置工具由主程序提供。"),
+                    .gap(px(6.))
+                    .child(icon(
+                        Icon::Refresh,
+                        15.,
+                        if can_refresh { p.accent } else { p.disabled.fg },
+                    ))
+                    .child("刷新市场")
+                    .when(can_refresh, |s| {
+                        s.on_click(cx.listener(|this, _, w, cx| {
+                            w.focus(&this.focus, cx);
+                            this.refresh_market(true, cx);
+                        }))
+                    }),
             )
     }
 
     fn plugin_card(&self, card: &Card<'_>, compact: bool, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        let (fg, bg) = card.native.map_or((p.accent, p.stage), |n| n.colors(p));
+        let (fg, bg) = card.native.map_or((p.muted, p.base), |n| n.colors(p));
         let button = |key: &str, label: &'static str, style, action| -> Stateful<Div> {
             let id = card.id.to_owned();
             let blocked = self.market.blocked(&id, action);
             div()
                 .id(gpui::SharedString::from(format!("{key}-{id}")))
                 .aria_label(format!("{label}{}", card.name))
-                .tab_index(2)
-                .button(if blocked { p.disabled } else { style })
+                .keyboard_button(if blocked { p.disabled } else { style }, 2)
                 .rounded(px(8.))
-                .h(px(34.))
+                .h(px(COMPACT))
                 .px(px(14.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(13.))
-                .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
                 .on_click(cx.listener(move |this, _, w, cx| {
+                    if blocked || this.market.blocked(&id, action) {
+                        return;
+                    }
                     w.focus(&this.focus, cx);
                     if this.market_action(&id, action, w, cx).is_err() {
                         this.market.notice = Some(("操作失败，请检查本地数据目录", true));
@@ -606,43 +719,44 @@ impl Launcher {
                 .child(label)
         };
         let mut actions = div().flex_none().flex().items_center().gap(px(4.));
-        if self.market.confirm.as_deref() == Some(card.id) {
-            actions = actions
-                .child(button("cancel", "取消", p.secondary, Action::Cancel))
-                .child(button("confirm", "确认卸载", p.danger, Action::Remove));
-        } else {
-            if !self.market.viewing_history() {
-                actions = actions.child(
-                    button("history", "更新日志", p.quiet, Action::History)
-                        .text_color(rgb(p.accent)),
-                );
-            }
-            if card.enabled.is_none() || card.upgrade_from.is_some() {
-                actions = if card.compatible {
-                    actions.child(button(
-                        "install",
-                        match (
-                            self.market.busy.as_deref() == Some(card.id),
-                            card.enabled.is_some(),
-                        ) {
-                            (true, true) => "更新中…",
-                            (true, false) => "安装中…",
-                            (false, true) => "更新",
-                            (false, false) => "安装",
-                        },
-                        p.primary,
-                        Action::Install,
-                    ))
-                } else {
-                    actions.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.warning))
-                            .child("需新版主程序"),
-                    )
-                };
-            }
-            if let Some(enabled) = card.enabled {
+        if !self.market.viewing_history() {
+            actions = actions.child(
+                button("history", "更新日志", p.quiet, Action::History).text_color(rgb(p.accent)),
+            );
+        }
+        if card.enabled.is_none() || card.upgrade_from.is_some() {
+            actions = if card.compatible {
+                actions.child(button(
+                    "install",
+                    match (
+                        self.market.busy.as_deref() == Some(card.id),
+                        card.enabled.is_some(),
+                    ) {
+                        (true, true) => "更新中…",
+                        (true, false) => "安装中…",
+                        (false, true) => "更新",
+                        (false, false) => "安装",
+                    },
+                    p.primary,
+                    Action::Install,
+                ))
+            } else {
+                actions.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(p.warning))
+                        .child("接口不匹配"),
+                )
+            };
+        }
+        if let Some(enabled) = card.enabled {
+            let runnable = self
+                .market
+                .depot
+                .installed
+                .get(card.id)
+                .is_none_or(|(m, _)| m.api == packages::API);
+            if runnable {
                 if enabled {
                     actions = actions.child(button("open", "打开", p.selected, Action::Open));
                 }
@@ -652,15 +766,13 @@ impl Launcher {
                     if enabled { p.quiet } else { p.primary },
                     Action::Toggle(!enabled),
                 ));
-                if card.native.is_none() {
-                    actions = actions.child(button("remove", "卸载", p.dismiss, Action::Remove));
-                }
+            } else if card.upgrade_from.is_none() {
+                actions = actions.child(div().text_color(rgb(p.warning)).child("需更新插件"));
             }
+            actions = actions.child(button("remove", "卸载", p.dismiss, Action::Remove));
         }
         let version = if let Some(old) = &card.upgrade_from {
             format!("v{old} → v{}", card.version)
-        } else if card.native.is_some() {
-            format!("内置 · v{}", card.version)
         } else {
             format!("v{}", card.version)
         };
@@ -671,30 +783,30 @@ impl Launcher {
         };
         let state = match card.enabled {
             Some(true) => "已启用",
-            Some(false) => "未启用",
+            Some(false) => "已停用",
             None => "未安装",
         };
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(14.))
-            .h(px(if compact { 77. } else { 98. }))
+            .gap(px(12.))
+            .h(px(if compact { 76. } else { 96. }))
             .px(px(18.))
-            .rounded(px(13.))
+            .rounded(px(PANEL_RADIUS))
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
             .child(
                 div()
-                    .size(px(46.))
+                    .size(px(44.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(13.))
+                    .rounded(px(PANEL_RADIUS))
                     .bg(rgb(bg))
-                    .child(icon(card.native.map_or(Icon::Grid, |n| n.icon), 25., fg)),
+                    .child(icon(card.native.map_or(Icon::Grid, |n| n.icon), 24., fg)),
             )
             .child(
                 div()
@@ -702,12 +814,12 @@ impl Launcher {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(5.))
+                    .gap(px(2.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(9.))
+                            .gap(px(8.))
                             .text_size(px(12.))
                             .child(
                                 div()
@@ -754,8 +866,13 @@ impl Launcher {
                         div()
                             .text_color(rgb(p.muted))
                             .line_height(px(20.))
-                            .max_h(px(40.))
-                            .overflow_hidden()
+                            .id(gpui::SharedString::from(format!("detail-{}", card.id)))
+                            .aria_label(format!("{}，{}", card.name, detail))
+                            .tooltip({
+                                let full = format!("{}\n{}", card.name, detail);
+                                move |_, cx| cx.new(|_| Tip(full.clone())).into()
+                            })
+                            .line_clamp(if compact { 1 } else { 2 })
                             .text_size(px(13.))
                             .child(detail),
                     ),
@@ -767,6 +884,46 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_installation_is_distinct_from_activation() {
+        let market = Market::default();
+        let mut prefs = Options::default();
+        let count = |prefs: &Options, tab| {
+            market
+                .cards(prefs)
+                .iter()
+                .filter(|c| c.visible(tab))
+                .count()
+        };
+        assert_eq!(count(&prefs, Tab::Installed), 3);
+        assert_eq!(count(&prefs, Tab::Enabled(false)), 0);
+        prefs.plugins.insert("notes".into(), false);
+        assert_eq!(count(&prefs, Tab::Installed), 3);
+        assert_eq!(count(&prefs, Tab::Enabled(false)), 1);
+        prefs.plugins.clear();
+        assert_eq!(count(&prefs, Tab::Installed), 0);
+        assert_eq!(count(&prefs, Tab::All), 3);
+    }
+
+    #[test]
+    fn catalog_refresh_keeps_local_management_available() {
+        let market = Market {
+            busy: Some(String::new()),
+            ..Default::default()
+        };
+        for action in [
+            Action::Open,
+            Action::Toggle(false),
+            Action::Toggle(true),
+            Action::Remove,
+            Action::History,
+        ] {
+            assert!(!market.blocked("test-echo", action));
+        }
+        assert!(!market.blocked("notes", Action::Install));
+        assert!(market.blocked("test-echo", Action::Install));
+    }
 
     #[test]
     fn market_tracks_new_ids_and_only_offers_compatible_updates() {
@@ -787,6 +944,16 @@ mod tests {
             sha256: "a".repeat(64),
         };
         market.depot.catalog.insert(id.clone(), entry.clone());
+        let mut duplicate = entry.clone();
+        duplicate.id = "a-second-tool".into();
+        market
+            .depot
+            .catalog
+            .insert(duplicate.id.clone(), duplicate.clone());
+        assert_eq!(market.duplicate_numbers()[id.as_str()], 2);
+        assert_eq!(market.cards(&prefs)[0].name, "示例 #1");
+        market.depot.catalog.remove(&duplicate.id);
+        assert!(market.duplicate_numbers().is_empty());
         assert_eq!(market.news(&prefs).as_deref(), Some("1 项插件动态"));
         prefs
             .plugin_seen

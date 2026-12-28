@@ -111,6 +111,9 @@ pub struct Button {
 }
 
 impl Button {
+    fn enabled(self) -> bool {
+        self.feedback.is_some()
+    }
     pub fn with_fill(self, fill: u32) -> Self {
         Self {
             fill: Some(fill),
@@ -120,6 +123,18 @@ impl Button {
 
     pub fn unfilled(self) -> Self {
         Self { fill: None, ..self }
+    }
+
+    /// Briefly lock a control during a write without recoloring the whole group.
+    pub fn pending(self, busy: bool) -> Self {
+        if busy {
+            Self {
+                feedback: None,
+                ..self
+            }
+        } else {
+            self
+        }
     }
 
     const fn filled(fg: u32, fill: u32, hover: u32, pressed: u32) -> Self {
@@ -146,10 +161,31 @@ impl Button {
 }
 
 pub trait ButtonStyle {
+    /// Register style, focus and activation together so they cannot disagree.
+    fn action_button(
+        self,
+        style: Button,
+        index: isize,
+        click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self;
     fn button(self, style: Button) -> Self;
+    fn keyboard_button(self, style: Button, index: isize) -> Self;
 }
 
 impl ButtonStyle for Stateful<Div> {
+    fn action_button(
+        self,
+        style: Button,
+        index: isize,
+        click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.keyboard_button(style, index)
+            .when(style.enabled(), |s| s.on_click(click))
+    }
+    fn keyboard_button(self, style: Button, index: isize) -> Self {
+        self.when(style.feedback.is_some(), |b| b.tab_index(index))
+            .button(style)
+    }
     fn button(self, style: Button) -> Self {
         let button = self
             .role(gpui::Role::Button)
@@ -157,18 +193,22 @@ impl ButtonStyle for Stateful<Div> {
             .when_some(style.fill, |s, fill| s.bg(rgb(fill)));
         match style.feedback {
             Some((hover, pressed)) => button
+                .focus_visible(|s| s.border_2().border_color(rgb(style.fg)))
                 .cursor_pointer()
-                .hover(|s| {
-                    let s = s.bg(rgb(hover));
-                    if style.fill.is_some() {
-                        s.shadow_sm()
-                    } else {
-                        s
-                    }
-                })
-                .active(|s| s.bg(rgb(pressed)).shadow(Vec::new())),
-            None => button.cursor_default(),
+                .hover(|s| s.bg(rgb(hover)))
+                .active(|s| s.bg(rgb(pressed))),
+            None => button
+                .tab_stop(false)
+                .aria_description("当前不可用")
+                .cursor_default(),
         }
+    }
+}
+
+impl Palette {
+    // Use with action_button. Disabled actions have no tab stop, hover or click target.
+    pub fn available(&self, style: Button, enabled: bool) -> Button {
+        if enabled { style } else { self.disabled }
     }
 }
 
@@ -192,6 +232,8 @@ pub struct Palette {
     pub primary: Button,
     pub secondary: Button,
     pub quiet: Button,
+    /// Inactive option on a segment track, whose background is already tinted.
+    pub segment: Button,
     pub selected: Button,
     pub danger: Button,
     pub dismiss: Button,
@@ -218,10 +260,11 @@ pub(super) const LIGHT: Palette = Palette {
     warning_bg: 0xffefd9,
     error: 0xb3213e,
     error_bg: 0xffe6ea,
-    capture: Button::filled(0x202249, 0xeaeaff, 0xe2e3ff, 0xd9dcfa),
+    capture: Button::filled(0x161b30, 0xffffff, 0xf6f7fb, 0xe9ecf3),
     primary: Button::filled(0xffffff, 0x514bdc, 0x443ec6, 0x3932ab),
     secondary: Button::filled(0x272e47, 0xeff1f7, 0xe4e7f2, 0xd7daea),
     quiet: Button::plain(0x303853, 0xe9ebf5, 0xdce0ef),
+    segment: Button::plain(0x202644, 0xcdd6fa, 0xb4c2f2),
     selected: Button::filled(0x3935ae, 0xe7e8ff, 0xdbdfff, 0xcdd2fa),
     danger: Button::filled(0xffffff, 0xbf2946, 0xa8203b, 0x8d1831),
     dismiss: Button::plain(0x832039, 0xffe4e9, 0xffcdd7),
@@ -244,10 +287,11 @@ pub(super) const DARK: Palette = Palette {
     warning_bg: 0x483322,
     error: 0xff96aa,
     error_bg: 0x4b2432,
-    capture: Button::filled(0xf2f3ff, 0x272a44, 0x303454, 0x373b5e),
+    capture: Button::filled(0xf2f3fb, 0x202432, 0x292e3e, 0x323647),
     primary: Button::filled(0x17173e, 0xafb2ff, 0xc3c6ff, 0x979bff),
     secondary: Button::filled(0xebeefb, 0x323647, 0x40455c, 0x4b5066),
     quiet: Button::plain(0xdce1f0, 0x3a4055, 0x494f66),
+    segment: Button::plain(0xf2f3ff, 0x343c5e, 0x495077),
     selected: Button::filled(0xe3e5ff, 0x383c70, 0x434882, 0x50548f),
     danger: Button::filled(0x3b0c19, 0xff889e, 0xffa2b3, 0xf26e89),
     dismiss: Button::plain(0xff9eb1, 0x512638, 0x692b40),
@@ -320,12 +364,35 @@ mod tests {
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn segment_feedback_stays_distinct_on_the_track() {
+        for p in [&LIGHT, &DARK] {
+            let (hover, pressed) = p.segment.feedback.unwrap();
+            let selected = p.primary.fill.unwrap();
+            assert!(contrast(p.stage, hover) >= 1.2);
+            assert!(contrast(hover, pressed) >= 1.2);
+            for bg in [p.stage, hover, pressed] {
+                assert!(contrast(selected, bg) >= 3.);
+                assert!(contrast(p.segment.fg, bg) >= 4.5);
+            }
+            for button in [p.segment, p.primary, p.dismiss] {
+                let pending = button.pending(true);
+                assert!(!pending.enabled());
+                assert_eq!((pending.fill, pending.fg), (button.fill, button.fg));
+            }
+        }
+    }
+
     #[test]
     fn button_and_status_text_contrast_in_both_themes() {
         let readable = |fg, bg| {
-            let (x, y) = (luminance(fg), luminance(bg));
-            let contrast = (x.max(y) + 0.05) / (x.min(y) + 0.05);
-            assert!(contrast >= 4.5, "{fg:06x} on {bg:06x}: {contrast:.2}");
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{fg:06x} on {bg:06x}: {ratio:.2}");
         };
         for p in [&LIGHT, &DARK] {
             for button in [
