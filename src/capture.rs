@@ -1,5 +1,6 @@
 //! Freeze the first valid desktop frame. A black image can be legitimate content.
 mod composition;
+pub(crate) mod detect;
 mod region;
 use crate::{
     frame::{Bitmap, Scene, Snapshot, Surface},

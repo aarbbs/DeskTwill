@@ -117,23 +117,71 @@ pub fn is_replay(sequence: u32) -> bool {
 }
 
 fn publish_block(owner: HWND, block: Block, format: u32, replay: bool) -> Result<()> {
+    publish(owner, block, format, replay, None).map(drop)
+}
+
+#[cfg(not(test))]
+pub fn copy_private(owner: HWND, text: &str) -> Result<u32> {
+    let exclude =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    ensure!(exclude != 0);
+    publish(
+        owner,
+        allocate(&unicode_bytes(text))?,
+        windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32,
+        true,
+        Some((exclude, allocate(&[1])?)),
+    )
+}
+
+// Check both sequence and owner while holding the clipboard. A later copy,
+// even from this same window, always wins.
+pub fn expire_private(owner: usize, sequence: u32) {
+    #[cfg(test)]
+    let _ = (owner, sequence);
+    #[cfg(not(test))]
+    unsafe {
+        if sequence != 0
+            && GetClipboardSequenceNumber() == sequence
+            && OpenClipboard(std::ptr::null_mut()) != 0
+        {
+            let _open = Clipboard;
+            if GetClipboardSequenceNumber() == sequence && GetClipboardOwner() as usize == owner {
+                EmptyClipboard();
+            }
+        }
+    }
+}
+
+fn publish(
+    owner: HWND,
+    block: Block,
+    format: u32,
+    replay: bool,
+    marker: Option<(u32, Block)>,
+) -> Result<u32> {
     unsafe {
         for attempt in 0..6 {
             if OpenClipboard(owner) != 0 {
                 let _open = Clipboard;
                 ensure!(EmptyClipboard() != 0, "无法清空剪贴板");
+                if let Some((tag, marker)) = marker {
+                    ensure!(
+                        !SetClipboardData(tag, marker.0).is_null(),
+                        "无法排除剪贴板历史"
+                    );
+                    std::mem::forget(marker);
+                }
                 ensure!(
                     !SetClipboardData(format, block.0).is_null(),
                     "无法写入剪贴板"
                 );
                 std::mem::forget(block); // The system now owns the movable allocation.
+                let sequence = GetClipboardSequenceNumber();
                 if replay {
-                    REPLAY.store(
-                        GetClipboardSequenceNumber(),
-                        std::sync::atomic::Ordering::Release,
-                    );
+                    REPLAY.store(sequence, std::sync::atomic::Ordering::Release);
                 }
-                return Ok(());
+                return Ok(sequence);
             }
             if attempt < 5 {
                 thread::sleep(Duration::from_millis(15));

@@ -5,7 +5,13 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
-        LibraryLoader::GetModuleHandleW, StationsAndDesktops::*, Threading::GetCurrentThreadId,
+        LibraryLoader::GetModuleHandleW,
+        RemoteDesktop::{
+            NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+            WTSUnRegisterSessionNotification,
+        },
+        StationsAndDesktops::*,
+        Threading::GetCurrentThreadId,
     },
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -75,6 +81,7 @@ const PROP: &str = "DeskTwill.Main.C038A64A";
 const SUB: usize = 0x4454;
 #[derive(Clone, Copy)]
 pub enum Action {
+    HidePrivate,
     Show,
     RememberPlacement,
     Notes,
@@ -167,6 +174,7 @@ fn menu(h: HWND, (notes, history): (bool, bool)) -> Option<Action> {
     }
 }
 struct Hook {
+    session: std::cell::Cell<bool>,
     plugins: std::cell::Cell<(bool, bool)>,
     maximized: std::cell::Cell<bool>,
     tx: async_channel::Sender<Action>,
@@ -195,6 +203,7 @@ impl Tray {
     pub fn new(h: HWND) -> (Self, async_channel::Receiver<Action>) {
         let (tx, rx) = async_channel::unbounded();
         let hook = Box::new(Hook {
+            session: false.into(),
             plugins: Default::default(),
             maximized: unsafe { IsZoomed(h) != 0 }.into(),
             tx,
@@ -205,6 +214,8 @@ impl Tray {
             unsafe { SetWindowSubclass(h, Some(proc), SUB, (&*hook as *const Hook) as usize) != 0 };
         if attached && !isolated() {
             unsafe {
+                hook.session
+                    .set(WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION) != 0);
                 SetPropW(h, wide(PROP).as_ptr(), h);
             }
         }
@@ -294,6 +305,9 @@ impl Drop for Tray {
                 notify(self.h, NIM_DELETE);
             }
             if self.attached && IsWindow(self.h) != 0 {
+                if self.hook.session.replace(false) {
+                    WTSUnRegisterSessionNotification(self.h);
+                }
                 RemovePropW(self.h, wide(PROP).as_ptr());
                 RemoveWindowSubclass(self.h, Some(proc), SUB);
             }
@@ -312,6 +326,15 @@ unsafe extern "system" fn proc(
         // SetWindowSubclass and Drop run on this same thread. Do not hold the
         // reference across TrackPopupMenu, which may process nested messages.
         let hook = &*(data as *const Hook);
+        if msg == WM_WTSSESSION_CHANGE
+            || msg == WM_POWERBROADCAST
+                && matches!(
+                    wp as u32,
+                    PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+                )
+        {
+            let _ = hook.tx.try_send(Action::HidePrivate);
+        }
         // Only queue a save after a drag or a change of maximize state, never
         // once per WM_MOVE / WM_SIZE while dragging a resize handle.
         let state_changed = match (msg, wp as u32) {
@@ -346,6 +369,9 @@ unsafe extern "system" fn proc(
             }
         }
         if msg == WM_NCDESTROY {
+            if hook.session.replace(false) {
+                WTSUnRegisterSessionNotification(h);
+            }
             if hook.installed.replace(false) {
                 notify(h, NIM_DELETE);
             }

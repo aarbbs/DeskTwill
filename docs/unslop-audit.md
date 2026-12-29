@@ -107,7 +107,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　只在便签里把 Ctrl+Enter 绑定为完成。独立插件里把它绑定到现有运行操作并显示键帽，或先忽略该组合。保留显式返回时的清理策略。
 - **验收**　输入两行后按组合键，仍停留在同一插件且原文完整。再次运行、主动返回、切到另一插件分别验证结果和清理边界。输入法组词时不执行。
-- **定位**　[src/ui/launcher/editor.rs:104-149](../src/ui/launcher/editor.rs#L104-L149) · [src/ui/launcher/library.rs:419-432](../src/ui/launcher/library.rs#L419-L432) · [src/ui/launcher/library.rs:537-563](../src/ui/launcher/library.rs#L537-L563) · [src/ui/launcher/library.rs:789-794](../src/ui/launcher/library.rs#L789-L794) · [src/ui/launcher/tool.rs:198-211](../src/ui/launcher/tool.rs#L198-L211)
+- **定位**　[src/ui/launcher/editor.rs:104-149](../src/ui/launcher/editor.rs#L104-L149) · [src/ui/launcher/library.rs:419-432](../src/ui/launcher/library.rs#L419-L432) · [src/ui/launcher/library.rs:537-563](../src/ui/launcher/library.rs#L537-L563) · [src/ui/launcher/library.rs:789-794](../src/ui/launcher/library.rs#L789-L794) · `src/ui/launcher/tool.rs:198-211`
 
 <a id="issue-03"></a>
 
@@ -131,7 +131,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　为原文处理保留制表符，显示宽度由排版层负责。若便签继续展开，应在转换前说清。换行归一化单独定义，不改写历史源记录。
 - **验收**　用上述两行、表格数据、纯空格行和末尾换行跑合成输入。插件收到两种行，单行 A⟨Tab⟩B 的 UTF-8 长度为 3，复制结果可回读。
-- **定位**　[src/ui/text_field.rs:260-275](../src/ui/text_field.rs#L260-L275) · [src/annotation/text.rs:119-125](../src/annotation/text.rs#L119-L125) · [src/ui/launcher/tool.rs:62-81](../src/ui/launcher/tool.rs#L62-L81) · [src/ui/launcher/library.rs:656-669](../src/ui/launcher/library.rs#L656-L669)
+- **定位**　[src/ui/text_field.rs:260-275](../src/ui/text_field.rs#L260-L275) · [src/annotation/text.rs:119-125](../src/annotation/text.rs#L119-L125) · `src/ui/launcher/tool.rs:62-81` · [src/ui/launcher/library.rs:656-669](../src/ui/launcher/library.rs#L656-L669)
 
 ## P2　操作准确性、可达性与反馈（19 项）
 
@@ -167,7 +167,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　首页、市场、侧栏、日志统一独立插件图标。重名时显示可区分的短 ID，详情和确认操作给出完整 ID，并纳入控件名称。保留已有内部 ID。
 - **验收**　安装同名、同版本、不同 ID 的两份样例。只看文字或只读控件名称，都能准确打开、更新或卸载目标项。
-- **定位**　[src/ui/launcher/navigation.rs:14-21](../src/ui/launcher/navigation.rs#L14-L21) · [src/ui/launcher/navigation.rs:352-355](../src/ui/launcher/navigation.rs#L352-L355) · [src/ui/launcher.rs:869-890](../src/ui/launcher.rs#L869-L890) · [src/ui/launcher/market.rs:591-621](../src/ui/launcher/market.rs#L591-L621) · [src/ui/launcher/market.rs:697-730](../src/ui/launcher/market.rs#L697-L730) · [src/ui/launcher/tool.rs:149-162](../src/ui/launcher/tool.rs#L149-L162)
+- **定位**　[src/ui/launcher/navigation.rs:14-21](../src/ui/launcher/navigation.rs#L14-L21) · [src/ui/launcher/navigation.rs:352-355](../src/ui/launcher/navigation.rs#L352-L355) · [src/ui/launcher.rs:869-890](../src/ui/launcher.rs#L869-L890) · [src/ui/launcher/market.rs:591-621](../src/ui/launcher/market.rs#L591-L621) · [src/ui/launcher/market.rs:697-730](../src/ui/launcher/market.rs#L697-L730) · `src/ui/launcher/tool.rs:149-162`
 
 <a id="issue-06"></a>
 
@@ -191,7 +191,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　用 2 px 外环和 2 px 面板色间隔，或用 primary.fg 画内环。预留边框空间，避免键盘移动时文本偏移。普通卡片可继续用 accent。
 - **验收**　浅深两套主题逐项 Tab 和 Shift+Tab。建议变化区域与原像素至少 3∶1，焦点、选中、按下三种状态可分别识别。
-- **定位**　[src/ui/theme.rs:200-255](../src/ui/theme.rs#L200-L255) · [src/ui/launcher/tool.rs:106-118](../src/ui/launcher/tool.rs#L106-L118) · [src/ui/launcher/market.rs:592-608](../src/ui/launcher/market.rs#L592-L608) · [src/ui/launcher/library.rs:928-944](../src/ui/launcher/library.rs#L928-L944) · [src/ui/launcher/library.rs:1369](../src/ui/launcher/library.rs#L1369)
+- **定位**　[src/ui/theme.rs:200-255](../src/ui/theme.rs#L200-L255) · `src/ui/launcher/tool.rs:106-118` · [src/ui/launcher/market.rs:592-608](../src/ui/launcher/market.rs#L592-L608) · [src/ui/launcher/library.rs:928-944](../src/ui/launcher/library.rs#L928-L944) · [src/ui/launcher/library.rs:1369](../src/ui/launcher/library.rs#L1369)
 
 <a id="issue-08"></a>
 
@@ -263,7 +263,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　首行保留“更新”和“打开”。管理动作收进有明确名称的菜单，日志链接保持可见。为两行摘要加省略号和键盘可读的完整内容。
 - **验收**　用 24 个汉字的名称、80 字更新说明和多位版本号，在三项与四项之间切换。关键动作不换行，不遮名称，能读完整说明。
-- **定位**　[src/ui/launcher/market.rs:431-447](../src/ui/launcher/market.rs#L431-L447) · [src/ui/launcher/market.rs:623-667](../src/ui/launcher/market.rs#L623-L667) · [src/ui/launcher/market.rs:689-694](../src/ui/launcher/market.rs#L689-L694) · [src/ui/launcher/market.rs:762-770](../src/ui/launcher/market.rs#L762-L770) · [src/ui/launcher/packages.rs:27-34](../src/ui/launcher/packages.rs#L27-L34) · [src/ui/launcher/packages.rs:74-94](../src/ui/launcher/packages.rs#L74-L94)
+- **定位**　[src/ui/launcher/market.rs:431-447](../src/ui/launcher/market.rs#L431-L447) · [src/ui/launcher/market.rs:623-667](../src/ui/launcher/market.rs#L623-L667) · [src/ui/launcher/market.rs:689-694](../src/ui/launcher/market.rs#L689-L694) · [src/ui/launcher/market.rs:762-770](../src/ui/launcher/market.rs#L762-L770) · `src/ui/launcher/packages.rs:27-34` · `src/ui/launcher/packages.rs:74-94`
 
 <a id="issue-14"></a>
 
@@ -323,7 +323,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　统一传递 enabled 和对应的无障碍状态，按场景跳过失效焦点项或说明原因。保持异步二次检查。
 - **验收**　对比无结果、处理中、有结果、暂停、受限五种状态的控件树。键盘与鼠标均不能触发禁用操作，读屏名称能区分状态。
-- **定位**　[src/ui/theme.rs:149-173](../src/ui/theme.rs#L149-L173) · [src/ui/launcher/tool.rs:106-118](../src/ui/launcher/tool.rs#L106-L118) · [src/ui/launcher/tool.rs:216-235](../src/ui/launcher/tool.rs#L216-L235) · [src/ui/launcher/market.rs:351-360](../src/ui/launcher/market.rs#L351-L360) · [src/ui/launcher/market.rs:591-609](../src/ui/launcher/market.rs#L591-L609)
+- **定位**　[src/ui/theme.rs:149-173](../src/ui/theme.rs#L149-L173) · `src/ui/launcher/tool.rs:106-118` · `src/ui/launcher/tool.rs:216-235` · [src/ui/launcher/market.rs:351-360](../src/ui/launcher/market.rs#L351-L360) · [src/ui/launcher/market.rs:591-609](../src/ui/launcher/market.rs#L591-L609)
 
 <a id="issue-19"></a>
 
@@ -371,7 +371,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　先让插件原文和结果共用 15/24 排版，正文及搜索用原生字距 0 做对照。保留中文字体回退、字素边界和 ICU 换行。截图标注属于输出内容，单独评估。
 - **验收**　同宽同文比较中英文、路径、版本和标点。四档 DPI 下验证光标、选择、行尾标点、换行位置和复制内容。
-- **定位**　[src/fonts.rs:5-28](../src/fonts.rs#L5-L28) · [src/ui/text_field.rs:310](../src/ui/text_field.rs#L310) · [src/ui/text_field.rs:377-379](../src/ui/text_field.rs#L377-L379) · [src/ui/text_field/layout.rs:64-113](../src/ui/text_field/layout.rs#L64-L113) · [src/ui/launcher/tool.rs:238-254](../src/ui/launcher/tool.rs#L238-L254) · [src/ui/launcher.rs:919-921](../src/ui/launcher.rs#L919-L921)
+- **定位**　[src/fonts.rs:5-28](../src/fonts.rs#L5-L28) · [src/ui/text_field.rs:310](../src/ui/text_field.rs#L310) · [src/ui/text_field.rs:377-379](../src/ui/text_field.rs#L377-L379) · [src/ui/text_field/layout.rs:64-113](../src/ui/text_field/layout.rs#L64-L113) · `src/ui/launcher/tool.rs:238-254` · [src/ui/launcher.rs:919-921](../src/ui/launcher.rs#L919-L921)
 
 <a id="issue-23"></a>
 
@@ -437,7 +437,7 @@ P1 优先复核可能造成内容损失或录音误判的路径。P2 影响理�
 
 - **建议**　优先统一同功能控件，建议紧凑 32、常规 36、搜索 40 或 44，内容边距 24，组内 8、组间 16。保留 1 px 边线和居中补偿。
 - **验收**　从首页到市场、设置、工具来回切换，同层级标题和内容左边对齐。小窗口按钮不挤字，原有可点击范围不缩小。
-- **定位**　[src/ui/launcher/navigation.rs:362-371](../src/ui/launcher/navigation.rs#L362-L371) · [src/ui/launcher/navigation.rs:462-470](../src/ui/launcher/navigation.rs#L462-L470) · [src/ui/launcher/navigation.rs:529-541](../src/ui/launcher/navigation.rs#L529-L541) · [src/ui/launcher/library.rs:935-942](../src/ui/launcher/library.rs#L935-L942) · [src/ui/launcher/tool.rs:110-117](../src/ui/launcher/tool.rs#L110-L117) · [src/ui/launcher/market.rs:597-607](../src/ui/launcher/market.rs#L597-L607) · [src/ui/launcher/settings.rs:347-356](../src/ui/launcher/settings.rs#L347-L356)
+- **定位**　[src/ui/launcher/navigation.rs:362-371](../src/ui/launcher/navigation.rs#L362-L371) · [src/ui/launcher/navigation.rs:462-470](../src/ui/launcher/navigation.rs#L462-L470) · [src/ui/launcher/navigation.rs:529-541](../src/ui/launcher/navigation.rs#L529-L541) · [src/ui/launcher/library.rs:935-942](../src/ui/launcher/library.rs#L935-L942) · `src/ui/launcher/tool.rs:110-117` · [src/ui/launcher/market.rs:597-607](../src/ui/launcher/market.rs#L597-L607) · [src/ui/launcher/settings.rs:347-356](../src/ui/launcher/settings.rs#L347-L356)
 
 <a id="issue-27"></a>
 

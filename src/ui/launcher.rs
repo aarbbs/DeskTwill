@@ -2,11 +2,9 @@ mod editor;
 mod library;
 mod market;
 mod navigation;
-pub(super) mod packages;
 pub(super) mod plugins;
 mod prompts;
 mod settings;
-mod tool;
 mod updater;
 
 use super::{
@@ -49,7 +47,6 @@ enum Section {
     History,
     Market,
     Capture,
-    Tool,
 }
 impl Section {
     fn is_library(self) -> bool {
@@ -97,6 +94,10 @@ impl Launcher {
         services.observe(window, cx, "launcher");
         Theme::watch(window, cx);
         cx.observe_window_activation(window, |this, w, cx| {
+            if !w.is_window_active() {
+                this.library.conceal();
+                cx.notify();
+            }
             if !w.is_window_active() && this.settings.sidebar.dragging() {
                 this.finish_drag(false, w, cx);
             }
@@ -118,6 +119,13 @@ impl Launcher {
             while let Ok(cmd) = commands.recv().await {
                 if view
                     .update_in(cx, |app, w, cx| {
+                        if matches!(cmd, desktop::Action::HidePrivate) {
+                            app.library.conceal();
+                            app.library.schedule_expiry(cx);
+                            app.library.refresh(cx);
+                            cx.notify();
+                            return;
+                        }
                         if matches!(cmd, desktop::Action::RememberPlacement) {
                             app.remember_placement(w, cx);
                             return;
@@ -164,7 +172,6 @@ impl Launcher {
         })
         .detach();
         let library = Library::new(data_dir, &prefs, cx);
-        let market = market::Market::new(&library);
         let checks = updates::Checks::load(library.database().ok(), &prefs.network);
         let login = desktop::login();
         let prompt =
@@ -197,7 +204,7 @@ impl Launcher {
             retry: None,
             guide: false,
             library,
-            market,
+            market: market::Market::default(),
             clear_message: None,
         }
     }
@@ -327,7 +334,8 @@ impl Launcher {
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        let (enabled, installed) = self.market.plugin_counts(&self.prefs);
+        let enabled = plugins::active(&self.prefs).count();
+        let total = plugins::CATALOG.len();
         let clips = plugins::CLIPS.enabled(&self.prefs);
         let recording = clips && self.library.recording;
         let update = match &self.update {
@@ -383,7 +391,7 @@ impl Launcher {
                     .gap(px(6.))
                     .items_center()
                     .child(icon(Icon::Grid, 14., p.muted))
-                    .child(format!("插件  {enabled} / {installed} 已启用")),
+                    .child(format!("插件  {enabled} / {total} 已启用")),
             )
             .when(clips, |s| {
                 s.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.line))).child(
@@ -482,8 +490,7 @@ impl Launcher {
 
     fn plugin_frame(
         &self,
-        name: &str,
-        version: impl std::fmt::Display,
+        plugin: &plugins::Plugin,
         actions: impl IntoElement,
         cx: &Context<Self>,
     ) -> Div {
@@ -493,7 +500,8 @@ impl Launcher {
         } else {
             "返回首页"
         };
-        let has_settings = Settings::available(self.library.section);
+        let name = plugin.title;
+        let version = plugin.version;
         div()
             .flex()
             .flex_col()
@@ -533,7 +541,7 @@ impl Launcher {
                     )
                     .child(div().flex_1())
                     .child(actions)
-                    .when(has_settings, |s| {
+                    .when(!plugin.pages.is_empty(), |s| {
                         s.child(
                             div()
                                 .id("plugin-settings")
@@ -929,6 +937,7 @@ fn shortcut_guide(p: &Palette) -> Div {
         ("切换模式", "F1 – F4"),
         ("重试截图", "F5"),
         ("移动工具栏", "Tab"),
+        ("智能裁剪 / 恢复原框", "I"),
         ("另存为", "Ctrl + S"),
         ("复制截图", "Enter"),
         ("复制颜色", "Ctrl + C"),
@@ -971,15 +980,15 @@ impl Launcher {
         let shortcuts = self
             .entries()
             .into_iter()
-            .filter(|e| !self.prefs.sidebar_hidden.contains(&e.id))
+            .filter(|e| !self.prefs.sidebar_hidden.contains(e.id))
             .take(navigation::SLOTS)
             .collect::<Vec<_>>();
 
         let count = (shortcuts.len() + 3) as f32;
         let row_height = ((height - 20.) / count - 4.).floor().clamp(28., 60.);
         let show_icons = row_height >= 44.;
-        let overflow = !shortcuts.iter().any(|e| e.selected(&self.library));
-        let item = |id: &str, title: &str, glyph, selected, slot: usize, suffix: Option<&str>| {
+        let overflow = !shortcuts.iter().any(|e| e.section == self.library.section);
+        let item = |id: &str, title: &str, glyph, selected, slot: usize| {
             let fg = if selected { p.accent } else { p.muted };
             let tint = rgb(if selected { p.accent } else { p.text });
             div()
@@ -1003,25 +1012,7 @@ impl Launcher {
                 .hover(|s| s.bg(tint.opacity(if selected { 0.1 } else { 0.05 })))
                 .active(|s| s.bg(tint.opacity(if selected { 0.14 } else { 0.09 })))
                 .focus_visible(|s| s.border_color(rgb(p.accent)))
-                .when(show_icons, |s| {
-                    s.child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .child(icon(glyph, 20., fg))
-                            .when_some(suffix, |s, v| {
-                                s.child(
-                                    div()
-                                        .max_w(px(42.))
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(fg))
-                                        .child(v.to_owned()),
-                                )
-                            }),
-                    )
-                })
+                .when(show_icons, |s| s.child(icon(glyph, 20., fg)))
                 .child(
                     div()
                         .w(px(60.))
@@ -1030,25 +1021,16 @@ impl Launcher {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(rgb(fg))
-                        .child(clipped_text(
-                            "rail-title",
-                            match (show_icons, suffix) {
-                                (false, Some(number)) => format!("{title} {number}"),
-                                _ => title.to_owned(),
-                            },
-                        )),
+                        .child(clipped_text("rail-title", title.to_owned())),
                 )
         };
         let nav = |title: &'static str, glyph, section, index| {
             let outside_rail = section == Section::Home
                 && overflow
-                && matches!(
-                    self.library.section,
-                    Section::Notes | Section::History | Section::Tool | Section::Capture
-                );
+                && plugins::for_section(self.library.section).is_some();
             let selected =
                 !self.settings.is_main() && (self.library.section == section || outside_rail);
-            item(title, title, glyph, selected, index, None)
+            item(title, title, glyph, selected, index)
                 .aria_label(title)
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if !this.library.confirming() {
@@ -1070,30 +1052,18 @@ impl Launcher {
             .border_color(rgb(p.line))
             .child(nav("首页", Icon::Home, Section::Home, 0));
         for (i, entry) in shortcuts.into_iter().enumerate() {
-            let id = entry
-                .native
-                .map_or_else(|| format!("rail-{}", entry.id), |p| p.title.to_owned());
-            let selected = !self.settings.is_main() && entry.selected(&self.library);
+            let selected = !self.settings.is_main() && self.library.section == entry.section;
             let label = if entry.id == plugins::CLIPS.id {
                 "剪贴板历史"
             } else {
-                &entry.title
+                entry.title
             };
-            let suffix = entry.number.map(|n| format!("#{n}"));
-            let accessible = navigation::display_name(label, entry.number);
             rail = rail.child(
-                item(
-                    &id,
-                    &entry.title,
-                    entry.icon(),
-                    selected,
-                    1 + i,
-                    suffix.as_deref(),
-                )
-                .aria_label(accessible)
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.open_entry(&entry.id, Section::Home, w, cx)
-                })),
+                item(entry.title, entry.title, entry.icon, selected, 1 + i)
+                    .aria_label(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.open_entry(entry, Section::Home, w, cx)
+                    })),
             );
         }
         let index = 1 + navigation::SLOTS;
@@ -1106,7 +1076,6 @@ impl Launcher {
                     Icon::Settings,
                     self.settings.is_main(),
                     index + 1,
-                    None,
                 )
                 .when(
                     self.checks.available.is_some()
@@ -1131,6 +1100,12 @@ impl Launcher {
 }
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.library.privacy_check(
+            self.prompt.is_some()
+                || self.settings.visible
+                || self.busy
+                || !window.is_window_active(),
+        );
         let p = palette(cx);
         let resume = self.retry.is_some();
         let viewport = window.viewport_size();
@@ -1182,29 +1157,17 @@ impl Render for Launcher {
                         _ if this.library.has_clip_selection() => {
                             ".local/previews/clip-selection.png"
                         }
+                        _ if this.library.masked_preview() => ".local/previews/clip-private.png",
                         _ if this.library.previewing() => ".local/previews/clip-preview.png",
                         _ if this.library.section == Section::Home
                             && !this.library.tool_query.buffer.value().is_empty() =>
                         {
                             ".local/previews/home-search.png"
                         }
-                        _ if this.library.section == Section::Tool => {
-                            ".local/previews/plugin-tool.png"
-                        }
-                        _ if this.library.section == Section::Market
-                            && this.market.has_uninstalled_releases() =>
-                        {
-                            ".local/previews/plugin-history-fresh.png"
-                        }
                         _ if this.library.section == Section::Market
                             && this.market.viewing_history() =>
                         {
                             ".local/previews/plugin-history.png"
-                        }
-                        _ if this.library.section == Section::Market
-                            && this.market.has_packages() =>
-                        {
-                            ".local/previews/market-available.png"
                         }
                         _ if this.library.section == Section::Market => {
                             ".local/previews/market.png"
@@ -1219,9 +1182,6 @@ impl Render for Launcher {
                         }
                         _ if this.entries().len() > navigation::SLOTS => {
                             ".local/previews/home-overflow.png"
-                        }
-                        _ if !this.market.depot.installed.is_empty() => {
-                            ".local/previews/launcher-plugins.png"
                         }
                         Preference::Light => ".local/previews/launcher-light.png",
                         Preference::Dark => ".local/previews/launcher-dark.png",
@@ -1332,18 +1292,10 @@ impl Render for Launcher {
             self.home_panel(width, cx)
         } else if self.library.section == Section::Market {
             self.market_panel(cx)
-        } else if self.library.section == Section::Tool {
-            self.tool_panel(cx)
-        } else if self.library.section.is_library() {
-            self.library_panel(gpui::size(px(width), px(height)), cx)
         } else {
-            self.plugin_frame(plugins::CAPTURE.title, plugins::CAPTURE.version, div(), cx)
-                .when_else(
-                    self.guide,
-                    |s| s.child(shortcut_guide(p)),
-                    |s| s.child(self.capture_button(cx)).child(self.modes(cx)),
-                )
-                .child(self.footer(cx))
+            let plugin =
+                plugins::for_section(self.library.section).expect("registered plugin page");
+            (plugin.render)(self, plugin, gpui::size(px(width), px(height)), cx)
         };
         let scroll = &self.library.workspace_scroll;
         let workspace = div()

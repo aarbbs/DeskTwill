@@ -1,4 +1,3 @@
-//! Host releases and independent market files use separate endpoints and limits.
 //! A release must include DeskTwill.exe and GitHub's SHA-256 asset digest.
 use anyhow::{Context as _, Result, ensure};
 use semver::Version;
@@ -12,7 +11,6 @@ pub(super) use network::{Network, Route};
 mod schedule;
 pub(super) use schedule::Checks;
 const API: &str = "https://api.github.com/repos/aarbbs/DeskTwill/releases";
-const MARKET_HOST: &str = "raw.githubusercontent.com";
 const MAX: u64 = 200 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub(super) struct Release {
@@ -90,17 +88,6 @@ impl State {
     }
 }
 
-pub(super) fn market_file(net: &Network, file: &str, limit: usize) -> Result<Vec<u8>> {
-    request(
-        net,
-        &format!("https://{MARKET_HOST}/aarbbs/DeskTwill/main/market/{file}"),
-        limit as u64,
-        "Accept: application/octet-stream",
-        None,
-        12_000,
-    )
-}
-
 fn request_failure(code: Option<i32>) -> &'static str {
     match code {
         Some(5) => "无法解析代理地址，请检查代理设置",
@@ -114,26 +101,15 @@ fn request_failure(code: Option<i32>) -> &'static str {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    // Only the opt-in integration test thread can contact the public catalog.
-    pub(super) static LIVE_MARKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn request(
     net: &Network,
     url: &str,
     limit: u64,
     accept: &str,
-    release_host: Option<&str>,
+    host: &str,
     total: u128,
 ) -> Result<Vec<u8>> {
-    let release = release_host.is_some();
-    let host = release_host.unwrap_or(MARKET_HOST);
-    let allowed = !super::desktop::isolated();
-    #[cfg(test)]
-    let allowed = allowed || (!release && LIVE_MARKET.get());
-    ensure!(allowed, "测试环境已禁用联网");
+    ensure!(!super::desktop::isolated(), "测试环境已禁用联网");
     let bin = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("Windows")?)
         .join("System32")
         .join("curl.exe");
@@ -161,11 +137,7 @@ fn request(
                 "--globoff",
                 "--fail",
                 "--silent",
-                if release {
-                    "--location"
-                } else {
-                    "--no-location"
-                },
+                "--location",
                 "--proto",
                 "=https",
                 "--proto-redir",
@@ -265,13 +237,13 @@ pub(super) fn check(net: &Network, channel: Channel) -> Result<Option<Release>> 
             &format!("{API}?per_page=30"),
             4 * 1024 * 1024,
             "Accept: application/vnd.github+json",
-            Some("api.github.com"),
+            "api.github.com",
             12_000,
         )?,
         channel,
     )
 }
-pub(super) fn digest(bytes: &[u8]) -> Result<String> {
+fn digest(bytes: &[u8]) -> Result<String> {
     let mut hash = [0; 32];
     ensure!(
         unsafe {

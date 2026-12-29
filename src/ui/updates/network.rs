@@ -1,4 +1,4 @@
-//! Explicit, ordered routes for both GitHub API and raw market requests.
+//! Explicit, ordered routes for release metadata and downloads.
 //! A configured proxy tunnels HTTPS. It never replaces the repository URL.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -100,9 +100,7 @@ impl Network {
     }
 
     pub(super) fn system_enabled(&self) -> bool {
-        self.route == Route::Auto
-            && (system_proxy("api.github.com").is_some()
-                || system_proxy(super::MARKET_HOST).is_some())
+        self.route == Route::Auto && system_proxy("api.github.com").is_some()
     }
 
     // Keep only an in-memory comparison token, never a log of system proxy details.
@@ -110,7 +108,6 @@ impl Network {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut hash);
         self.routes("api.github.com").hash(&mut hash);
-        self.routes(super::MARKET_HOST).hash(&mut hash);
         hash.finish()
     }
 
@@ -184,34 +181,23 @@ mod tests {
     fn desktop_proxy_honors_https_and_windows_exceptions() {
         let servers = "http=proxy:80; HTTPS=secure:8080;ftp=files:21";
         assert_eq!(
-            https_proxy(super::super::MARKET_HOST, servers, "<local>;*.internal"),
+            https_proxy("api.github.com", servers, "<local>;*.internal"),
             Some("secure:8080")
         );
         assert_eq!(
-            https_proxy(super::super::MARKET_HOST, "proxy:80", ""),
+            https_proxy("api.github.com", "proxy:80", ""),
             Some("proxy:80")
         );
+        assert_eq!(https_proxy("api.github.com", "http=proxy:80", ""), None);
         assert_eq!(
-            https_proxy(super::super::MARKET_HOST, "http=proxy:80", ""),
+            https_proxy("api.github.com", servers, "localhost;*.github.com"),
             None
         );
         assert_eq!(
-            https_proxy(
-                super::super::MARKET_HOST,
-                servers,
-                "localhost;*.githubusercontent.com"
-            ),
+            https_proxy("api.github.com", servers, "api.github.com:443"),
             None
         );
-        assert_eq!(
-            https_proxy(
-                super::super::MARKET_HOST,
-                servers,
-                "raw.githubusercontent.com:443"
-            ),
-            None
-        );
-        assert_eq!(https_proxy(super::super::MARKET_HOST, " ", ""), None);
+        assert_eq!(https_proxy("api.github.com", " ", ""), None);
     }
 
     #[test]

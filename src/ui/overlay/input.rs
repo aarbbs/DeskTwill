@@ -242,6 +242,7 @@ impl Overlay {
             return;
         }
         if let Some(redo) = history_key(k, ctrl, shift) {
+            self.crop.cancel();
             self.editor.history(redo);
             self.text_changed(w, cx);
             return;
@@ -323,7 +324,8 @@ impl Overlay {
             }
         {
             let step = if shift { 10 } else { 1 };
-            if self.selection.nudge(dx * step, dy * step, ctrl) {
+            if self.selection.nudge(dx * step, dy * step, ctrl) || self.crop.running() {
+                self.crop.cancel();
                 self.error = None;
                 cx.notify();
             }
@@ -333,6 +335,7 @@ impl Overlay {
             return;
         }
         match k {
+            "i" if !mods.modified() => self.smart_crop(false, cx),
             "enter" if !ctrl => self.command(Action::Copy, w, cx),
             "s" if ctrl => self.command(Action::Save, w, cx),
             "tab" => {

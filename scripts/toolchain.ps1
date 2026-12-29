@@ -1,4 +1,4 @@
-# Called by the main, plugin and MCP builds after setting project-local RUSTUP_HOME.
+# Called by the main and MCP builds after setting project-local RUSTUP_HOME.
 $ErrorActionPreference = 'Stop'
 $version = '1.29.4'
 $sha256 = '0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b'

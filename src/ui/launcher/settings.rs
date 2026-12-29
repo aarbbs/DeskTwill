@@ -10,7 +10,7 @@ mod about;
 mod privacy;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Page {
+pub(super) enum Page {
     #[default]
     General,
     Keys,
@@ -25,27 +25,11 @@ const MAIN_PAGES: &[(Page, &str, Icon)] = &[
     (Page::About, "更新与关于", Icon::Refresh),
 ];
 fn plugin_pages(section: Section) -> &'static [(Page, &'static str, Icon)] {
-    match section {
-        Section::Capture => &[
-            (Page::Capture, "截图与录屏", Icon::Capture),
-            (Page::Keys, "快捷键", Icon::Keys),
-        ],
-        Section::History => &[
-            (Page::Privacy, "记录与隐私", Icon::Shield),
-            (Page::Keys, "快捷键", Icon::Keys),
-        ],
-        Section::Notes => &[(Page::Keys, "快捷键", Icon::Keys)],
-        _ => &[],
-    }
+    plugins::for_section(section).map_or(&[], |p| p.pages)
 }
 
 fn key_slots(section: Section) -> std::ops::Range<usize> {
-    match section {
-        Section::Capture => 0..4,
-        Section::History => 4..5,
-        Section::Notes => 5..6,
-        _ => 0..0,
-    }
+    plugins::for_section(section).map_or(0..0, |p| p.keys.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +41,7 @@ enum Op {
     Login,
     Close(Closing),
     Double,
+    AutoCrop,
     Pointer,
     Language(u8),
     Record(bool),
@@ -198,7 +183,6 @@ impl Launcher {
         }
         if !desktop::isolated() {
             cx.spawn(async move |view, cx| {
-                let mut initial = true;
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_secs(60))
@@ -212,11 +196,7 @@ impl Launcher {
                             if this.prefs.auto_check && this.checks.app.app_due() {
                                 this.check_update(false, cx);
                             }
-                            if !initial {
-                                this.check_market(cx);
-                            }
-                            initial = false;
-                            if this.settings.visible || this.library.section == Section::Market {
+                            if this.settings.visible {
                                 cx.notify();
                             }
                         })
@@ -241,6 +221,7 @@ impl Library {
             return Ok(());
         }
         let dir = self.dir.clone().context("本地数据不可用")?;
+        let session = self.database()?.session();
         self.capacity_busy = true;
         cx.spawn(async move |view, cx| {
             // Most writes finish within a frame. Only show progress for a slow
@@ -262,7 +243,7 @@ impl Library {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut db = Store::open(&dir)?;
+                    let mut db = Store::open(&dir)?.with_session(session);
                     let change = if let Some((image, keep, approved)) = change {
                         db.set_category_limit(image, keep, approved)?
                     } else {
@@ -345,6 +326,7 @@ impl Launcher {
             }
             Op::Close(how) => p.closing = how,
             Op::Double => p.capture.double = !p.capture.double,
+            Op::AutoCrop => p.capture.auto_crop = !p.capture.auto_crop,
             Op::Pointer => p.capture.pointer = !p.capture.pointer,
             Op::Language(i) => p.capture.language = i,
             Op::Record(on) if plugins::CLIPS.enabled(&p) => self.library.set_recording(on, cx)?,
@@ -399,13 +381,12 @@ impl Launcher {
                 self.settings.secondary = Field::new(&self.prefs.download.prefix);
                 self.settings.download = self.prefs.download.clone();
                 self.checks.detect_change(&self.prefs.network);
-                if !desktop::isolated() && !self.prefs.manual_only {
-                    if self.prefs.auto_check && self.checks.app.app_due() {
-                        self.check_update(false, cx);
-                    }
-                    if self.checks.market.started() {
-                        self.check_market(cx);
-                    }
+                if !desktop::isolated()
+                    && !self.prefs.manual_only
+                    && self.prefs.auto_check
+                    && self.checks.app.app_due()
+                {
+                    self.check_update(false, cx);
                 }
                 return Ok(());
             }
@@ -436,6 +417,7 @@ impl Launcher {
             op,
             Op::Close(_)
                 | Op::Double
+                | Op::AutoCrop
                 | Op::Pointer
                 | Op::Language(_)
                 | Op::Reset
@@ -1081,12 +1063,20 @@ impl Settings {
                 .child(group(
                     "截图",
                     p,
-                    vec![sw(
-                        "双击选区复制",
-                        "也可以按 Enter 复制截图。",
-                        capture.double,
-                        Op::Double,
-                    )],
+                    vec![
+                        sw(
+                            "双击选区复制",
+                            "也可以按 Enter 复制截图。",
+                            capture.double,
+                            Op::Double,
+                        ),
+                        sw(
+                            "框选后自动识别图片边界",
+                            "新框选时贴合图片边界。按 I 可手动裁剪或恢复原框。",
+                            capture.auto_crop,
+                            Op::AutoCrop,
+                        ),
+                    ],
                 ))
                 .child(group(
                     "录屏",
@@ -1131,10 +1121,6 @@ impl Settings {
     }
 }
 impl Settings {
-    pub(super) fn available(section: Section) -> bool {
-        !plugin_pages(section).is_empty()
-    }
-
     pub(super) fn is_main(&self) -> bool {
         self.visible && self.plugin.is_none()
     }
@@ -1191,12 +1177,10 @@ impl Settings {
                 .child(name),
             );
         }
-        let title = match self.plugin {
-            Some(Section::Notes) => "便签设置",
-            Some(Section::History) => "剪贴板设置",
-            Some(Section::Capture) => "截图设置",
-            _ => "设置",
-        };
+        let title = self
+            .plugin
+            .and_then(plugins::for_section)
+            .map_or_else(|| "设置".to_owned(), |p| format!("{}设置", p.title));
         let section = pages
             .iter()
             .find(|(page, _, _)| *page == self.page)

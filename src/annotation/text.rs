@@ -232,7 +232,7 @@ mod tests {
 }
 
 #[test]
-fn plugin_input_distinguishes_tabs_and_spaces() {
+fn text_input_distinguishes_tabs_and_spaces() {
     let mut b = Buffer::default();
     b.replace(None, "A\tB\r\nA    B", false, None);
     assert_eq!(b.value(), "A\tB\nA    B");

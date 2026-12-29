@@ -37,6 +37,7 @@ pub enum Icon {
     Bell,
     Refresh,
     Select,
+    Crop,
     Box,
     Arrow,
     Text,
@@ -94,6 +95,9 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         }
         Icon::Scan => "M6 3H3V7M18 3H21V7M6 21H3V17M18 21H21V17M7 8V7H17V8M12 7V17M9 17H15",
         Icon::Select => "M5 3L20 13L13 14L10 21Z M13 14L19 21",
+        Icon::Crop => {
+            "M3 3L8 8M3 8H8V3 M21 3L16 8M21 8H16V3 M3 21L8 16M3 16H8V21 M21 21L16 16M21 16H16V21"
+        }
         Icon::Box => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4Z",
         Icon::Arrow => "M4 20L20 4M9 4H20V15",
         Icon::Text => "M4 8V4H20V8M12 4V20M8 20H16",

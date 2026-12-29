@@ -258,6 +258,7 @@ impl Bitmap {
     }
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub scene: Scene,
     pub bitmap: Bitmap,

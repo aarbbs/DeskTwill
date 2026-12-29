@@ -49,6 +49,7 @@ impl FieldHost for Launcher {
             return false;
         }
         if search {
+            self.library.conceal();
             self.library.clear_clip_selection();
         } else if self.library.section == Section::History {
             self.library.notice = None;
@@ -98,8 +99,8 @@ impl Launcher {
             cx.notify();
             return;
         }
-        if self.library.section == Section::Tool {
-            self.library.tool.edited();
+        if let Some(field) = &mut self.library.account {
+            field.reveal = true;
             self.library.notice = None;
             w.notify_text_input_changed(&self.focus);
             cx.notify();
@@ -143,6 +144,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let searching = self.library.searching;
+        let account = self.library.account.is_some();
         let section = self.library.section;
         let tools = section == Section::Home;
         let notes = self.library.section == Section::Notes;
@@ -152,6 +154,9 @@ impl Launcher {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let ctrl = mods.control;
+        if account && ctrl && matches!(key, "x" | "c") {
+            return;
+        }
         if draft.buffer.marked.is_some() {
             if key == "escape" {
                 draft.buffer.clear_mark(true);
@@ -187,22 +192,11 @@ impl Launcher {
             );
             return;
         }
-        if let Some(action) = editor_action(section, key, ctrl) {
-            if notes
-                && ctrl
-                && key == "enter"
-                && !self.library.draft.as_ref().is_some_and(Draft::can_finish)
+        if key == "escape" || (notes && ctrl && key == "enter") {
+            if !event.is_held
+                && (key == "escape" || self.library.draft.as_ref().is_some_and(Draft::can_finish))
             {
-                return;
-            }
-            if !event.is_held {
-                match action {
-                    EditorAction::Run => {
-                        self.run_tool(cx);
-                        cx.notify();
-                    }
-                    EditorAction::Back => self.library_command(Command::Back, w, cx),
-                }
+                self.library_command(Command::Back, w, cx);
             }
             return;
         }
@@ -217,7 +211,7 @@ impl Launcher {
                 });
                 cx.notify();
             }
-            _ => match draft.edit_key(event, searching, w, cx) {
+            _ => match draft.edit_key(event, searching || account, w, cx) {
                 Ok(true) => self.editor_changed(w, cx),
                 Ok(false) => {}
                 Err(message) => {
@@ -237,8 +231,6 @@ impl Launcher {
                 Kind::Search
             };
             (self.library.query_mut(), kind)
-        } else if self.library.section == Section::Tool {
-            (&mut self.library.tool.input, Kind::Plugin)
         } else {
             (&mut self.library.draft.as_mut().unwrap().field, Kind::Note)
         };
@@ -427,29 +419,6 @@ impl EntityInputHandler for Launcher {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
         self.input().is_some_and(Field::editing)
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum EditorAction {
-    Run,
-    Back,
-}
-
-fn editor_action(section: Section, key: &str, ctrl: bool) -> Option<EditorAction> {
-    match (section, key, ctrl) {
-        (_, "escape", _) | (Section::Notes, "enter", true) => Some(EditorAction::Back),
-        (Section::Tool, "enter", true) => Some(EditorAction::Run),
-        _ => None,
-    }
-}
-
-#[test]
-fn ctrl_enter_keeps_plugin_input() {
-    use EditorAction::{Back, Run};
-    assert_eq!(editor_action(Section::Tool, "enter", true), Some(Run));
-    assert_eq!(editor_action(Section::Tool, "enter", false), None);
-    assert_eq!(editor_action(Section::Notes, "enter", true), Some(Back));
-    assert_eq!(editor_action(Section::Tool, "escape", false), Some(Back));
 }
 
 #[test]

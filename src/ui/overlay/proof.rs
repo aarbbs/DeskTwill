@@ -203,6 +203,7 @@ impl Overlay {
             self.snap.scene.desktop,
             self.anchor,
             false,
+            self.mode,
         );
         bar.x = 49.;
         bar.width = 402.;

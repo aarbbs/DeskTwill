@@ -236,7 +236,7 @@ impl Settings {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(rgb(p.muted))
-                                    .child("桌面工具箱，集成截图、便签、剪贴板和可扩展插件。"),
+                                    .child("桌面工具箱，内置截图、便签和剪贴板，可按需启用。"),
                             ),
                     )
                     .child(btn("查看本版本更新", Op::ViewChanges, p.secondary)),
@@ -333,7 +333,7 @@ impl Settings {
         let network = vec![
             item(
                 Icon::Network,
-                "网络代理 · 主程序与插件市场",
+                "网络代理 · 主程序更新",
                 description,
                 segment(
                     vec![
@@ -364,7 +364,7 @@ impl Settings {
             switch(
                 Icon::Shield,
                 "仅手动联网",
-                "暂停主程序和插件市场的自动检查。已发出的请求可能继续完成。",
+                "暂停主程序的自动更新检查。已发出的请求可能继续完成。",
                 prefs.manual_only,
                 Op::ManualOnly,
             ),

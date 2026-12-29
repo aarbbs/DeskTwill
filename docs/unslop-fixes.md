@@ -62,7 +62,7 @@
 | [19](../src/ui/launcher/navigation.rs) | [搜索](screenshots/home-search.png) | 输入框右侧显示回车会打开的实际目标，翻页保持首项语义。长目标可悬停查看。 | 空结果、分页和搜索回车 |
 | [20](../src/ui/launcher/navigation.rs) | [便签](screenshots/launcher-light.png) | 首页和回车目标使用“新建便签”，侧栏仍进入便签列表。旧名称和 ID 继续可搜索。 | 入口名称和搜索单测、MCP 搜索 |
 | [21](../src/ui/launcher/library.rs) | [剪贴板](screenshots/history.png) | 关闭时统一写“记录已关闭”，不暗示已经采集过。插件启用和记录授权独立。 | 首次选择、暂停、撤销授权回归 |
-| [22](../src/ui/launcher/tool.rs) | [文字排版](screenshots/plugin-tool.png) | 插件原文与结果共用 GPUI 字形排版、15 px 字号和 24 px 行高，保留中文回退及字素边界。 | 同文对照与四档局部缩放样例 |
+| 22 | [文字排版](screenshots/plugin-tool.png) | 插件原文与结果共用 GPUI 字形排版、15 px 字号和 24 px 行高，保留中文回退及字素边界。 | 同文对照与四档局部缩放样例 |
 | [23](../docs/guide.md) | [文档插图](screenshots/launcher-light.png) | 按当前构建更新指南和说明引用图。按本轮生成时间、图像解码及逐文件哈希核对。 | 文档链接和 PNG 校验 |
 
 ### P3

@@ -42,6 +42,10 @@ impl Selection {
         self.drag.is_some()
     }
 
+    pub fn creating(&self) -> bool {
+        self.drag.is_some_and(|d| d.hit == Hit::New)
+    }
+
     /// Deltas are in capture pixels. Resize from the exclusive right/bottom
     /// edges, keeping the top-left corner and at least one pixel.
     pub fn nudge(&mut self, dx: i32, dy: i32, resize: bool) -> bool {
@@ -231,6 +235,23 @@ mod tests {
         assert_eq!(s.chosen, Some(Rect::new(120, 240, 300, 400)));
         drag(&mut s, Point::new(200, 300), Point::new(2048, 1400));
         assert_eq!(s.chosen, Some(Rect::new(1740, 920, 1920, 1080)));
+    }
+
+    #[test]
+    fn only_a_new_drag_can_trigger_auto_crop() {
+        let mut s = Selection::new(DESK, Point::default());
+        s.begin(Point::default(), WIN, 5);
+        assert!(s.creating());
+        assert!(s.release(Point::default())); // Window click.
+        for p in [Point::default(), Point::new(WIN.x, WIN.y)] {
+            s.begin(p, WIN, 5);
+            assert!(!s.creating());
+            assert!(!s.release(Point::new(p.x + 3, p.y + 3)));
+        }
+        s.begin(Point::new(600, 500), WIN, 5);
+        assert!(s.creating());
+        assert!(!s.release(Point::new(200, 200)));
+        assert!(!s.creating());
     }
 
     #[test]

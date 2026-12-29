@@ -1,3 +1,4 @@
+mod crop;
 mod input;
 mod live;
 mod loupe;
@@ -64,7 +65,8 @@ struct Preview {
 }
 
 pub(super) struct Overlay {
-    snap: Snapshot,
+    snap: Arc<Snapshot>,
+    crop: crop::Crop,
     mask_note: gpui::SharedString,
     image: Arc<RenderImage>,
     selection: Selection,
@@ -153,6 +155,7 @@ impl Overlay {
         }
         let resumed = selection.chosen.is_some();
         cx.on_release(|view, cx| {
+            view.crop.cancel();
             if let Some(p) = view.studio.image.take() {
                 cx.drop_image(p, None);
             }
@@ -171,7 +174,8 @@ impl Overlay {
         let prefs = *cx.global::<super::options::CaptureOptions>();
         Self {
             mask_note: restriction::note(&snap.scene),
-            snap,
+            snap: Arc::new(snap),
+            crop: crop::Crop::default(),
             image,
             selection,
             loupe: Default::default(),
@@ -234,6 +238,7 @@ impl Overlay {
         if self.busy || self.handle_offset.is_some() {
             return;
         }
+        self.crop.cancel();
         self.error = None;
         let p = self.point(w, e.position);
         self.selection.pointer = p;
@@ -272,6 +277,9 @@ impl Overlay {
             self.snap.scene.hover(p),
             (5. * w.scale_factor()).round() as i32,
         );
+        if self.selection.creating() {
+            self.crop.reset();
+        }
         cx.notify();
     }
 
@@ -323,6 +331,7 @@ impl Overlay {
             self.editor.finish();
             cx.notify();
         } else if self.selection.dragging() {
+            let new_area = self.selection.creating();
             let click = self.selection.release(p);
             self.anchor = p;
             if self.mode == Mode::Shot
@@ -332,6 +341,8 @@ impl Overlay {
                 && self.selection.chosen.is_some_and(|r| r.contains(p))
             {
                 self.command(Action::Copy, w, cx);
+            } else if new_area && !click && self.prefs.auto_crop {
+                self.smart_crop(true, cx);
             }
             cx.notify();
         }
@@ -346,6 +357,7 @@ impl Overlay {
         } else if self.editor.tool != Tool::Select {
             self.editor.tool = Tool::Select;
         } else if self.selection.chosen.is_some() {
+            self.crop.reset();
             self.selection.reset();
             self.flipped = false;
             self.resumed = false;
@@ -360,6 +372,7 @@ impl Overlay {
         if self.closing {
             return;
         }
+        self.crop.cancel();
         if action == Action::Cancel {
             if self.busy && self.mode == Mode::Ocr {
                 self.ocr_ticket += 1;
@@ -561,7 +574,7 @@ impl Render for Overlay {
         let (l, t, rr, b) = (m.x(r.x), m.y(r.y), m.x(r.right), m.y(r.bottom));
         let (width, height) = (m.x(scene.desktop.right), m.y(scene.desktop.bottom));
         let anchor = if committed { self.anchor } else { p };
-        let bar = Bar::place(scene, m, r, anchor, self.flipped);
+        let bar = Bar::place(scene, m, r, anchor, self.flipped, self.mode);
         let (ty, lx, ly) = (bar.y, bar.label_x, bar.label_y);
         let hit = self.selection.hit(p, (5. * m.scale).round() as i32);
         let mut root = div()
@@ -808,7 +821,14 @@ mod tests {
             Rect::new(-6, 637, 0, 640),
         ] {
             for flip in [false, true] {
-                let bar = Bar::place(&scene, m, area, Point::new(area.x, area.y), flip);
+                let bar = Bar::place(
+                    &scene,
+                    m,
+                    area,
+                    Point::new(area.x, area.y),
+                    flip,
+                    Mode::Shot,
+                );
                 let (first, last) = bar.occupied(true);
                 assert!(screen.contains(m.physical(bar.x, first)));
                 assert!(screen.contains(m.physical(bar.x + bar.width, last)));
@@ -835,7 +855,7 @@ mod tests {
                         width,
                         height,
                         ..
-                    } = Bar::place(&scene, m, r, anchor, false);
+                    } = Bar::place(&scene, m, r, anchor, false, Mode::Shot);
                     assert!(monitor.contains(m.physical(x, y)));
                     assert!(monitor.contains(m.physical(x + width, y + height)));
                 }

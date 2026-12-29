@@ -90,7 +90,7 @@ impl Settings {
         let message = self.notice.as_deref().unwrap_or(if self.show_progress {
             "正在调整历史记录…"
         } else {
-            ""
+            "验证码暂存 3 分钟，密码暂存 15 分钟，暂停时清除"
         });
         div()
             .text_size(px(13.))
@@ -213,6 +213,7 @@ impl Settings {
         let recording = app.library.recording;
         let [t, i] = self.usage;
         let total = t.stored.count + i.stored.count;
+        let temporary = app.library.temporary_count();
         let size = space(t.stored.bytes + i.stored.bytes);
         let line = || card(p).h(px(50.)).flex().items_center().justify_between();
         body.pt(px(6.))
@@ -238,14 +239,17 @@ impl Settings {
                                 div()
                                     .text_color(rgb(p.muted))
                                     .text_size(px(13.))
-                                    .child(format!("共 {total} 条 · 已用 {size}")),
+                                    .child(format!(
+                                        "已存 {total} 条 · {size} · 暂存 {temporary} 条"
+                                    )),
                             ),
                     )
                     .child(
                         action(
                             "清空历史",
                             Op::Clear,
-                            p.available(p.dismiss, total > 0).pending(busy),
+                            p.available(p.dismiss, total > 0 || temporary > 0)
+                                .pending(busy),
                             cx,
                         )
                         .child("清空全部历史"),

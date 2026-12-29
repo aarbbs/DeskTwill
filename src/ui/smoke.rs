@@ -80,6 +80,7 @@ pub(super) fn assert_frame_size(w: &gpui::Window, frame: &image::RgbaImage) {
 
 static CALLS: AtomicU32 = AtomicU32::new(0);
 pub(super) static TRAY_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub(super) static PRIVATE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static RETRIES: AtomicU32 = AtomicU32::new(0);
 static AUTO_COPIES: AtomicU32 = AtomicU32::new(0);
 pub(super) static HOTKEY_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -94,7 +95,7 @@ pub(super) fn starting_restricted() -> bool {
 }
 fn synthetic() -> Result<Snapshot> {
     let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
-    if (7..=13).contains(&n) || n == 19 {
+    if (7..=13).contains(&n) || (19..=22).contains(&n) {
         let mut scene = sample::scene()?;
         if n == 13 {
             scene.scene.protected = vec![crate::frame::Restriction {
@@ -198,7 +199,13 @@ fn sink(h: HWND, action: Action, image: Cow<'_, Bitmap>) -> Result<Option<&'stat
         assert!(output::save_path(h)?.is_none());
         return Ok(None);
     }
-    if image.width == 800 {
+    if image.width == 800 && CALLS.load(Ordering::SeqCst) == 22 {
+        let snap = sample::scene()?;
+        assert_eq!(
+            image.bytes,
+            snap.bitmap.crop(&snap.scene, sample::CARD)?.bytes
+        );
+    } else if image.width == 800 {
         // Coordinates are relative to the window, just like the gestures below.
         let pixel = |x: usize, y: usize| image.bytes.as_chunks::<4>().0[(y - 92) * 800 + x - 100];
         let tile = pixel(135, 434);
@@ -376,6 +383,62 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     preview();
     tap(578, 348);
     let generation = db.recording().unwrap().expect("explicit opt-in");
+    // Only synthetic values and the test clipboard sink are used here.
+    let contact = "sample@example.org";
+    db.record(generation, Clip::Text("another@example.org".into()))
+        .unwrap();
+    let second_id = db.index(Filter::Private, "").unwrap()[0].id;
+    db.record(generation, Clip::Text(contact.into())).unwrap();
+    let private_id = db.index(Filter::Private, "").unwrap()[0].id;
+    tap(321, 182);
+    pause(220);
+    preview();
+    #[cfg(feature = "visual-tests")]
+    assert!(std::path::Path::new(".local/previews/clip-private.png").is_file());
+    let visible = || PRIVATE_VISIBLE.load(Ordering::SeqCst);
+    assert!(!visible());
+    tap(616, 385);
+    type_text(h, "work");
+    key(h, VK_RETURN);
+    pause(250);
+    assert!(db.guard(private_id).unwrap().unwrap().has_account);
+    assert!(!visible());
+    tap(719, 153);
+    assert!(visible());
+    key(h, VK_DOWN);
+    pause(170);
+    assert!(!visible());
+    key(h, VK_UP);
+    pause(170);
+    assert!(!visible());
+    for (message, reason) in [
+        (WM_WTSSESSION_CHANGE, 7),
+        (WM_POWERBROADCAST, PBT_APMSUSPEND),
+    ] {
+        tap(719, 153);
+        assert!(visible());
+        unsafe {
+            PostMessageW(h, message, reason as usize, 0);
+        }
+        pause(180);
+        assert!(!visible());
+    }
+    tap(719, 153);
+    assert!(visible());
+    pause(10200);
+    assert!(!visible());
+    tap(811, 153);
+    assert_eq!(
+        crate::clipboard::COPIED_TEXT
+            .lock()
+            .unwrap()
+            .take()
+            .as_deref(),
+        Some(contact)
+    );
+    db.delete(false, private_id).unwrap();
+    db.delete(false, second_id).unwrap();
+    println!("Masked history preview used the protected copy path");
     db.record(generation, Clip::Text("会议室 3A  ·  下午两点".into()))
         .unwrap();
     db.record(generation, Clip::Image(sample::itinerary().unwrap()))
@@ -473,14 +536,14 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         .unwrap()
         .expect("history re-enabled after confirmation");
     tap(36, 444);
-    tap(752, 387); // Disable the history plugin while recording.
+    tap(812, 387); // Disable the history plugin while recording.
     assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
     assert!(!db.record(generation, Clip::Text("late".into())).unwrap());
-    tap(752, 387);
+    tap(812, 387);
     assert!(options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
-    tap(695, 387);
+    tap(747, 387);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 3);
     tap(802, 94);
     preview();
@@ -694,7 +757,8 @@ fn exercise(theme_path: &std::path::Path) {
             press(36, 95);
             press(596, 92); // Home announcements lead to the market list.
             assert!(prefs().plugin_seen.is_empty());
-            press(625, 387); // Open the clipboard release notes on the third row.
+            press(672, 387); // Open the clipboard release notes on the third row.
+            preview();
             assert_eq!(prefs().plugin_seen.len(), 1);
             assert!(prefs().plugin_seen.contains_key("clipboard"));
             assert_eq!(prefs().plugins.len(), 3);
@@ -762,9 +826,14 @@ fn exercise(theme_path: &std::path::Path) {
     press(36, 164);
     press(802, 94);
     preview();
-    press(822, 304);
+    assert!(!prefs().capture.auto_crop);
+    press(822, 250);
+    assert!(prefs().capture.auto_crop);
+    press(822, 250);
+    assert!(!prefs().capture.auto_crop);
+    press(822, 368);
     assert!(prefs().capture.pointer);
-    press(822, 304);
+    press(822, 368);
     assert!(!prefs().capture.pointer);
     press(146, 186);
     preview();
@@ -851,44 +920,20 @@ fn exercise(theme_path: &std::path::Path) {
     println!("Host and plugin settings, return, theme, shortcuts and preferences verified");
     press(36, 95);
     exercise_library(h, dpi, theme_path.parent().unwrap());
-    launcher::packages::stage_sample(false, "test-echo");
-    let packages = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
-    press(36, 444);
-    press(810, 515);
-    assert!(packages.plugin_history("test-echo").unwrap().is_empty());
-    press(812, 162);
-    pause(250);
-    assert_eq!(packages.packages().unwrap()[0].1, "1.0.0");
-    assert_eq!(packages.plugin_history("test-echo").unwrap().len(), 1);
-    let prefs = || options::Options::load(&packages).unwrap();
-    press(36, 95);
-    preview();
-    let check_tool = |text: &str| {
-        type_text(h, text);
-        press(818, 144);
-        pause(200);
-        press(803, 321);
-        assert_eq!(
-            crate::clipboard::COPIED_TEXT
-                .lock()
-                .unwrap()
-                .take()
-                .as_deref(),
-            Some(text)
-        );
-        key(h, VK_ESCAPE);
-        pause(180);
-    };
-    press(36, 338);
-    check_tool("侧栏");
-    press(610, 338); // Escape from the rail should have returned home.
-    check_tool("首页");
+    let db = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
+    let prefs = || options::Options::load(&db).unwrap();
     press(220, 146);
-    type_text(h, "回显");
+    type_text(h, "录屏");
     preview();
     key(h, VK_RETURN);
     pause(180);
-    check_tool("搜索");
+    press(802, 94); // Search opened capture, so settings should belong to it.
+    press(822, 368);
+    assert!(prefs().capture.pointer);
+    press(822, 368);
+    key(h, VK_ESCAPE);
+    pause(150);
+    press(36, 95);
     press(810, 92);
     preview();
     // The item follows the pointer, but cancelling before release must never write preferences.
@@ -912,7 +957,7 @@ fn exercise(theme_path: &std::path::Path) {
     press(810, 290);
     assert!(prefs().sidebar_hidden.contains("notes"));
     pause(180);
-    press(810, 418);
+    press(810, 354);
     assert_eq!(prefs().sidebar_order[1], "notes");
     assert!(prefs().sidebar_hidden.is_empty());
     pause(180);
@@ -931,204 +976,26 @@ fn exercise(theme_path: &std::path::Path) {
     key(h, VK_ESCAPE);
     pause(180);
     press(36, 444);
-    println!(
-        "Installed plugin verified from homepage, sidebar and search, with persisted ordering"
-    );
-    press(682, 162); // Open the installed WebAssembly tool.
-    type_text(h, "上海");
-    key(h, VK_RETURN);
-    type_text(h, "杭州");
-    key(h, VK_RETURN);
-    type_text(h, "上海");
-    press(818, 144);
-    pause(250);
-    preview();
-    press(803, 321);
-    assert_eq!(
-        crate::clipboard::COPIED_TEXT
-            .lock()
-            .unwrap()
-            .take()
-            .as_deref(),
-        Some("上海\n杭州\n上海")
-    );
-    press(36, 230); // Navigate directly to notes, then reopen the tool.
-    press(36, 444);
-    press(682, 162);
-    type_text(h, "苏州");
-    press(818, 144);
-    pause(250);
-    press(803, 321);
-    assert_eq!(
-        crate::clipboard::COPIED_TEXT
-            .lock()
-            .unwrap()
-            .take()
-            .as_deref(),
-        Some("苏州"),
-        "input must be discarded even when leaving via the sidebar"
-    );
-    key(h, VK_ESCAPE);
-    pause(180);
-    launcher::packages::stage_sample(true, "test-echo");
-    press(810, 515);
-    preview();
-    #[cfg(feature = "visual-tests")]
-    {
-        // The update notes on the first card overflow its single line.
-        let market_frame = || {
-            image::open(".local/previews/market-available.png")
-                .unwrap()
-                .to_rgba8()
-        };
-        let before = market_frame();
-        mouse(h, WM_MOUSEMOVE, 204 * dpi / 96, 173 * dpi / 96);
-        pause(1100);
-        key(h, VK_F10);
-        pause(200);
-        let after = market_frame();
-        assert_local_change(&before, &after, &[[176, 178, 610, 330]]);
-        println!("Clipped plugin notes surfaced below the hovered row");
-        preview();
-    }
-    press(565, 162); // Preview an update without adding it to local history.
-    assert_eq!(packages.plugin_history("test-echo").unwrap().len(), 1);
-    press(628, 172); // Update directly from this plugin's log.
-    pause(250);
-    assert_eq!(packages.packages().unwrap()[0].1, "1.0.1");
-    let releases = packages.plugin_history("test-echo").unwrap();
-    assert_eq!(releases.len(), 2);
-    assert_eq!(releases[0].version, "1.0.1");
-    assert_eq!(releases[1].version, "1.0.0");
-    assert!(
-        releases
-            .iter()
-            .all(|r| r.was_installed && r.installed_on.is_some())
-    );
-    press(120, 88); // Back to the list, reopen the saved history.
-    press(621, 162);
-    preview();
-    key(h, VK_ESCAPE);
-    pause(180);
-    press(812, 162);
-    press(578, 334);
-    assert!(packages.packages().unwrap().is_empty());
-    // Use a fresh identity for a direct first install of the latest artifact.
-    launcher::packages::stage_sample(true, "fresh-echo");
-    press(810, 515);
-    press(812, 162);
-    pause(250);
-    let fresh = packages.plugin_history("fresh-echo").unwrap();
-    assert_eq!(fresh.len(), 2);
-    assert!(fresh[0].was_installed && fresh[0].installed_on.is_some());
-    assert!(!fresh[1].was_installed && fresh[1].installed_on.is_none());
-    press(621, 162);
-    preview();
-    key(h, VK_ESCAPE);
-    pause(180);
-    // Simulate the previous host's current-version-only log in this temporary
-    // test profile. The explicit backfill must leave the installed module alone.
-    let old_profile =
-        rusqlite::Connection::open(theme_path.parent().unwrap().join("desktwill.sqlite3")).unwrap();
-    old_profile
-        .execute_batch(
-            "DELETE FROM plugin_releases WHERE id='fresh-echo' AND was_installed=0;
-         UPDATE plugin_releases SET sequence=NULL WHERE id='fresh-echo';",
-        )
-        .unwrap();
-    drop(old_profile);
-    let before = packages.module("fresh-echo", "1.0.1").unwrap();
-    press(621, 162);
-    assert_eq!(packages.plugin_history("fresh-echo").unwrap().len(), 1);
-    press(816, 252); // 补齐日志
-    pause(250);
-    assert_eq!(packages.plugin_history("fresh-echo").unwrap(), fresh);
-    assert_eq!(packages.module("fresh-echo", "1.0.1").unwrap(), before);
-    key(h, VK_ESCAPE);
-    pause(180);
-    press(812, 162);
-    press(578, 334);
-    assert!(packages.packages().unwrap().is_empty());
-    for id in ["demo-one", "demo-two", "demo-three"]
-        .map(String::from)
-        .into_iter()
-        .chain((0..14).map(|i| format!("tail-{i}")))
-    {
-        launcher::packages::stage_sample(true, &id);
-        press(810, 515);
-        press(812, 162);
-        pause(250);
-    }
-    assert_eq!(packages.packages().unwrap().len(), 17);
-    // Four shortcuts leave the bottom controls accessible. Two independent
-    // tools with the same display name must never share their scratch buffers.
-    press(36, 342);
-    type_text(h, "不能泄漏");
+    let notes = || db.index(crate::store::Filter::Notes, "").unwrap().len();
+    let count = notes();
+    assert!(count > 0);
+    press(812, 278); // Turn off notes while preserving the stored content.
+    assert!(!prefs().plugins["notes"]);
+    assert_eq!(notes(), count);
+    press(812, 278);
+    assert!(prefs().plugins["notes"]);
+    assert_eq!(notes(), count);
+    let history = db.plugin_history("clipboard").unwrap();
+    assert_eq!(history.len(), 1);
+    press(812, 387);
+    assert!(!prefs().plugins["clipboard"]);
+    assert_eq!(db.plugin_history("clipboard").unwrap(), history);
+    press(812, 387);
+    assert!(prefs().plugins["clipboard"]);
+    assert!(db.recording().unwrap().is_none());
+    assert_eq!(db.plugin_history("clipboard").unwrap(), history);
     press(36, 95);
-    press(236, 449);
-    check_tool("直接切换");
-    preview();
-    key(h, VK_NEXT); // The last row of home cards starts below the viewport.
-    pause(180);
-    press(229, 518);
-    check_tool("滚动到底部");
-    press(220, 146);
-    type_text(h, "demo-two");
-    key(h, VK_RETURN);
-    pause(180);
-    check_tool("更多工具");
-    let previous = prefs().sidebar_order;
-    press(443, 205); // The entire filtered card opens the plugin.
-    check_tool("卡片右上角");
-    assert_eq!(prefs().sidebar_order, previous);
-    press(36, 507);
-    press(146, 186);
-    preview();
-    // Three built-ins and 17 packages. Send just one move, then hold still
-    // until the opposite end of the list reaches the pointer.
-    let hold_edge = |start: i32, edge: i32, cancel: bool| {
-        let before_drag = prefs().sidebar_order;
-        let x = 285 * dpi / 96;
-        let start = start * dpi / 96;
-        let edge = edge * dpi / 96;
-        mouse(h, WM_MOUSEMOVE, x, start);
-        mouse(h, WM_LBUTTONDOWN, x, start);
-        unsafe {
-            assert_ne!(
-                PostMessageW(h, WM_MOUSEMOVE, 1, (x | (edge << 16)) as isize),
-                0
-            );
-        }
-        pause(if cancel { 480 } else { 1800 });
-        assert_eq!(prefs().sidebar_order, before_drag);
-        if cancel {
-            key(h, VK_ESCAPE);
-            pause(130);
-        }
-        #[cfg(feature = "visual-tests")]
-        if edge > start && !cancel {
-            key(h, VK_F10);
-            pause(180);
-        }
-        mouse(h, WM_LBUTTONUP, x, edge);
-        pause(320);
-    };
-    hold_edge(226, 528, true);
-    assert_eq!(prefs().sidebar_order, previous);
-    hold_edge(226, 528, false);
-    let saved = prefs().sidebar_order;
-    assert_eq!(saved.last().unwrap(), "capture", "{saved:?}");
-    hold_edge(502, 202, false);
-    assert_eq!(prefs().sidebar_order[0], "capture");
-    println!("20 active plugins: stationary edge drags reached the last and first positions");
-    key(h, VK_ESCAPE);
-    pause(160);
-    println!("Four shortcuts, same-name plugin isolation and overflow search passed");
-    press(36, 95);
-    assert_eq!(packages.plugin_history("test-echo").unwrap(), releases);
-    println!(
-        "Independent plugin discovery, run, update, full offline history on first install and removal passed"
-    );
+    println!("Local plugin search, ordering, switches and data retention verified");
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     press(36, 164);
     click(h, 165 * dpi / 96, 190 * dpi / 96);
@@ -1192,7 +1059,8 @@ fn exercise(theme_path: &std::path::Path) {
     } else {
         100 - 35 * dpi / 96
     };
-    click(overlay, 560 - 102 * dpi / 96, y);
+    let bar_end = 560.max(582 * dpi / 96);
+    click(overlay, bar_end - 102 * dpi / 96, y);
     let dialog = wait("另存截图");
     unsafe {
         PostMessageW(dialog, WM_CLOSE, 0, 0);
@@ -1201,7 +1069,7 @@ fn exercise(theme_path: &std::path::Path) {
     assert!(find("另存截图", true).is_null());
     assert_eq!(find(SHOT, true), overlay);
     assert_eq!(OUTPUT.lock().unwrap().len(), 2);
-    click(overlay, 560 - 44 * dpi / 96, y);
+    click(overlay, bar_end - 44 * dpi / 96, y);
     wait(MAIN);
     assert_eq!(
         OUTPUT.lock().unwrap().last(),
@@ -1220,7 +1088,7 @@ fn exercise(theme_path: &std::path::Path) {
         unsafe { GetForegroundWindow() } == overlay
     );
     click(overlay, 200, 200);
-    click(overlay, 550 - 138 * dpi / 96, 350 + 35 * dpi / 96);
+    click(overlay, bar_end - 138 * dpi / 96, 350 + 35 * dpi / 96);
     pause(300);
     assert!(find(SHOT, true).is_null());
     assert_ne!(unsafe { IsIconic(h) }, 0);
@@ -1267,6 +1135,36 @@ fn exercise(theme_path: &std::path::Path) {
         find(SHOT, true).is_null(),
         "OCR close button must exit the overlay"
     );
+    wait(MAIN);
+    press(36, 164);
+    let crop = |expected, edit: fn(HWND)| {
+        trigger();
+        let shot = wait(SHOT);
+        drag(shot, &[(55, 63), (945, 562)]);
+        pause(120);
+        edit(shot);
+        key(shot, VK_RETURN);
+        wait(MAIN);
+        assert_eq!(OUTPUT.lock().unwrap().last(), Some(&expected));
+    };
+    crop((Action::Copy, 797, 459), |shot| {
+        key(shot, VK_I);
+        pause(140);
+        drag(shot, &[(900, 552), (897, 551)]);
+    });
+    crop((Action::Copy, 890, 499), |shot| {
+        click(shot, 463, 596); // Smart crop on the untrimmed area.
+        pause(120);
+        key(shot, VK_RIGHT);
+        key(shot, VK_I); // Restore even after a nudge.
+    });
+    press(802, 94);
+    press(822, 250);
+    assert!(prefs().capture.auto_crop);
+    key(h, VK_ESCAPE);
+    pause(180);
+    crop((Action::Copy, 800, 460), |_| {});
+    println!("Smart crop: shortcut, resize, toolbar, restore and automatic pixels verified");
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     println!("All modes ended, clipboard sequence unchanged");
 }

@@ -1,63 +1,27 @@
-//! Launch from installed metadata. Refreshing the catalog never changes a shortcut.
-use super::*;
+//! Home, search and the sidebar share the same enabled plugin list.
+use super::{plugins::Plugin, *};
 use gpui::{CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString};
 use std::{collections::HashMap, time::Instant};
 
 pub(super) const SLOTS: usize = 4;
 
-pub(super) struct Entry {
-    pub id: String,
-    pub title: String,
-    pub number: Option<usize>,
-    pub description: String,
-    pub native: Option<&'static plugins::Plugin>,
-}
+type Entry = &'static Plugin;
 
-impl Entry {
-    pub fn icon(&self) -> Icon {
-        self.native.map_or(Icon::Grid, |p| p.icon)
+impl Plugin {
+    fn home_name(&self) -> &'static str {
+        self.home_label.unwrap_or(self.title)
     }
 
-    pub fn colors(&self, p: &Palette) -> (u32, u32) {
-        self.native
-            .map_or((p.muted, p.base), |plugin| plugin.colors(p))
-    }
-
-    pub fn selected(&self, library: &Library) -> bool {
-        self.native.map_or_else(
-            || library.tool.id() == Some(self.id.as_str()),
-            |plugin| library.section == plugin.section,
-        )
-    }
-
-    fn name(&self) -> String {
-        display_name(&self.title, self.number)
-    }
-    fn home_name(&self) -> String {
-        if self.id == plugins::NOTES.id {
-            "新建便签".into()
-        } else {
-            self.name()
-        }
-    }
     fn home_action(&self) -> String {
-        if self.id == plugins::NOTES.id {
-            return self.home_name();
-        }
-        format!("打开 {}", self.name())
+        self.home_label
+            .map_or_else(|| format!("打开 {}", self.title), str::to_owned)
     }
+
     fn matches(&self, query: &str) -> bool {
         query.is_empty()
-            || [&self.home_name(), &self.title, &self.description, &self.id]
+            || [self.home_name(), self.title, self.description, self.id]
                 .iter()
                 .any(|value| value.to_lowercase().contains(query))
-    }
-}
-
-pub(super) fn display_name(name: &str, number: Option<usize>) -> String {
-    match number {
-        Some(n) => format!("{name} #{n}"),
-        None => name.to_owned(),
     }
 }
 
@@ -78,12 +42,12 @@ fn ordered(prefs: &Options, mut entries: Vec<Entry>) -> Vec<Entry> {
         .iter()
         .enumerate()
         .rev()
-        .map(|(n, id)| (id, n))
+        .map(|(n, id)| (id.as_str(), n))
         .collect();
     entries.sort_by_key(|e| {
         (
-            prefs.sidebar_hidden.contains(&e.id),
-            positions.get(&e.id).copied().unwrap_or(usize::MAX),
+            prefs.sidebar_hidden.contains(e.id),
+            positions.get(e.id).copied().unwrap_or(usize::MAX),
         )
     });
     entries
@@ -95,10 +59,10 @@ fn customize(prefs: &mut Options, entries: &[Entry], id: &str, action: Move) {
     };
     let n = entries
         .iter()
-        .take_while(|e| !prefs.sidebar_hidden.contains(&e.id))
+        .take_while(|e| !prefs.sidebar_hidden.contains(e.id))
         .count();
     let visible = &entries[..n];
-    let mut order: Vec<_> = visible.iter().map(|e| e.id.clone()).collect();
+    let mut order: Vec<_> = visible.iter().map(|e| e.id.to_owned()).collect();
     match action {
         Move::Up if index > 0 && index < n => order.swap(index, index - 1),
         Move::Down if index + 1 < n => order.swap(index, index + 1),
@@ -120,7 +84,7 @@ fn customize(prefs: &mut Options, entries: &[Entry], id: &str, action: Move) {
     let mut seen = std::collections::BTreeSet::new();
     prefs.sidebar_order.retain(|key| seen.insert(key.clone()));
     for key in &mut prefs.sidebar_order {
-        if visible.iter().any(|e| e.id == *key) {
+        if visible.iter().any(|e| e.id == key.as_str()) {
             *key = active.next().unwrap();
         }
     }
@@ -227,7 +191,7 @@ impl Sidebar {
             positions: entries
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (e.id.clone(), self.top(i, &e.id, now)))
+                .map(|(i, e)| (e.id.to_owned(), self.top(i, e.id, now)))
                 .collect(),
         });
     }
@@ -235,28 +199,7 @@ impl Sidebar {
 
 impl Launcher {
     pub(super) fn entries(&self) -> Vec<Entry> {
-        let numbers = self.market.duplicate_numbers();
-        let native = plugins::active(&self.prefs).map(|p| Entry {
-            id: p.id.into(),
-            title: p.title.into(),
-            number: None,
-            description: p.description.into(),
-            native: Some(p),
-        });
-        let installed = self
-            .market
-            .depot
-            .installed
-            .values()
-            .filter(|(m, enabled)| *enabled && m.api == packages::API)
-            .map(|(m, _)| Entry {
-                id: m.id.clone(),
-                title: m.name.clone(),
-                number: numbers.get(m.id.as_str()).copied(),
-                description: m.description.clone(),
-                native: None,
-            });
-        ordered(&self.prefs, native.chain(installed).collect())
+        ordered(&self.prefs, plugins::active(&self.prefs).collect())
     }
 
     pub(super) fn filtered_tools(&self) -> Vec<Entry> {
@@ -397,7 +340,7 @@ impl Launcher {
         let entries = self.entries();
         let total = entries
             .iter()
-            .take_while(|e| !self.prefs.sidebar_hidden.contains(&e.id))
+            .take_while(|e| !self.prefs.sidebar_hidden.contains(e.id))
             .count();
         let count = total.min(SLOTS);
         let sidebar = &self.settings.sidebar;
@@ -437,9 +380,7 @@ impl Launcher {
                         "拖动左侧手柄或点击箭头排序。侧栏显示前 4 项，隐藏后仍可从首页打开。"
                     },
                 ))
-                .when(entries.is_empty(), |s| {
-                    s.child("请先在插件市场安装并启用工具")
-                });
+                .when(entries.is_empty(), |s| s.child("请先在插件市场启用工具"));
         let now = Instant::now();
         let mut list = div()
             .relative()
@@ -465,7 +406,7 @@ impl Launcher {
                 || (!sidebar.dragging()
                     && sidebar.slide.as_ref().is_some_and(|s| s.moving == entry.id));
             let button = |label: &'static str, action: Move, enabled: bool| {
-                let id = entry.id.clone();
+                let id = entry.id;
                 let arrow = match action {
                     Move::Up => Some(Icon::Up),
                     Move::Down => Some(Icon::Down),
@@ -473,7 +414,7 @@ impl Launcher {
                 };
                 div()
                     .id(SharedString::from(format!("sidebar-{id}-{label}")))
-                    .aria_label(format!("{label} {}", entry.name()))
+                    .aria_label(format!("{label} {}", entry.title))
                     .keyboard_button(
                         if !enabled {
                             p.disabled
@@ -491,7 +432,7 @@ impl Launcher {
                     .justify_center()
                     .when(enabled, |b| {
                         b.on_click(
-                            cx.listener(move |this, _, w, cx| this.arrange(&id, action, w, cx)),
+                            cx.listener(move |this, _, w, cx| this.arrange(id, action, w, cx)),
                         )
                     })
                     .when_some(arrow, |s, g| {
@@ -508,14 +449,14 @@ impl Launcher {
             } else {
                 "已隐藏".into()
             };
-            let y = sidebar.top(i, &entry.id, now);
+            let y = sidebar.top(i, entry.id, now);
             let handle = div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(COMPACT))
                 .when(i < total && total > 1, |s| {
-                    let id = entry.id.clone();
+                    let id = entry.id;
                     s.child(
                         div()
                             .size_full()
@@ -523,7 +464,7 @@ impl Launcher {
                             .items_center()
                             .justify_center()
                             .id(SharedString::from(format!("drag-{id}")))
-                            .aria_label(format!("拖动排序 {}", entry.name()))
+                            .aria_label(format!("拖动排序 {}", entry.title))
                             .rounded(px(6.))
                             .hover(|s| s.bg(rgb(p.stage)))
                             .cursor(if is_drag {
@@ -541,7 +482,7 @@ impl Launcher {
                                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                                     let sidebar = &mut this.settings.sidebar;
                                     sidebar.drag = Some(Drag {
-                                        id: id.clone(),
+                                        id: id.to_owned(),
                                         from: i,
                                         to: i,
                                         max: total - 1,
@@ -584,14 +525,14 @@ impl Launcher {
                         .text_color(rgb(if slot < count { p.accent } else { p.muted }))
                         .child(position),
                 )
-                .child(icon(entry.icon(), 18., p.muted))
+                .child(icon(entry.icon, 18., p.muted))
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .truncate()
                         .text_size(px(14.))
-                        .child(entry.name()),
+                        .child(entry.title),
                 )
                 .when(i < total, |s| {
                     s.child(
@@ -640,14 +581,14 @@ impl Launcher {
 
     pub(super) fn open_home_entry(
         &mut self,
-        entry: &Entry,
+        entry: &Plugin,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, command)) = entry.native.and_then(|p| p.shortcut) {
+        if let Some((_, command)) = entry.shortcut {
             self.library_command(command, w, cx);
         } else {
-            self.open_entry(&entry.id, Section::Home, w, cx);
+            self.open_entry(entry, Section::Home, w, cx);
         }
     }
 
@@ -660,8 +601,7 @@ impl Launcher {
             self.key.label.as_deref()
         } else {
             entry
-                .native
-                .and_then(|plugin| plugin.shortcut)
+                .shortcut
                 .map(|(slot, _)| self.prefs.keys[slot].as_str())
         };
         let mut header = div()
@@ -677,7 +617,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(entry.icon(), 20., color)),
+                    .child(icon(entry.icon, 20., color)),
             )
             .child(
                 div()
@@ -739,9 +679,9 @@ impl Launcher {
                     .line_height(px(20.))
                     .text_color(rgb(p.muted))
                     .line_clamp(2)
-                    .child(entry.description.clone()),
+                    .child(entry.description),
             )
-            .on_click(cx.listener(move |this, _, w, cx| this.open_home_entry(&entry, w, cx)));
+            .on_click(cx.listener(move |this, _, w, cx| this.open_home_entry(entry, w, cx)));
         div().flex_1().min_w_0().child(open)
     }
 
@@ -752,7 +692,7 @@ impl Launcher {
         let first = entries
             .first()
             .filter(|_| self.library.searching)
-            .map(Entry::home_action);
+            .map(|p| p.home_action());
         let filtering = !self.library.tool_query.buffer.value().trim().is_empty();
         let search = self.field(true, cx);
         let mut list = div()
@@ -878,9 +818,9 @@ impl Launcher {
                                 .button(p.selected)
                                 .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
                                 .text_size(px(12.))
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.show_plugin_changes(w, cx)),
-                                )
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.library_command(Command::Go(Section::Market), w, cx)
+                                }))
                                 .child(div().size(px(6.)).rounded_full().bg(rgb(p.accent)))
                                 .child(label),
                         )
@@ -984,42 +924,51 @@ impl Launcher {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{plugins::Plugin, *};
 
     fn tools(prefs: &Options, total: usize) -> Vec<Entry> {
-        ordered(
-            prefs,
-            (0..total)
-                .map(|index| Entry {
-                    id: format!("plugin-{index}"),
-                    title: format!("测试工具 {index}"),
-                    number: None,
-                    description: format!("Text conversion {index}"),
-                    native: None,
+        use std::sync::LazyLock;
+        static LABELS: LazyLock<Vec<[String; 3]>> = LazyLock::new(|| {
+            (0..256)
+                .map(|i| {
+                    [
+                        format!("plugin-{i}"),
+                        format!("测试工具 {i}"),
+                        format!("Text conversion {i}"),
+                    ]
                 })
-                .collect(),
-        )
+                .collect()
+        });
+        static TOOLS: LazyLock<Vec<Plugin>> = LazyLock::new(|| {
+            LABELS
+                .iter()
+                .map(|[id, title, description]| {
+                    let mut plugin = plugins::CAPTURE.clone();
+                    plugin.id = id;
+                    plugin.title = title;
+                    plugin.description = description;
+                    plugin
+                })
+                .collect()
+        });
+        ordered(prefs, TOOLS[..total].iter().collect())
     }
 
     fn rail(prefs: &Options, total: usize) -> Vec<String> {
         tools(prefs, total)
             .into_iter()
-            .filter(|e| !prefs.sidebar_hidden.contains(&e.id))
+            .filter(|e| !prefs.sidebar_hidden.contains(e.id))
             .take(SLOTS)
-            .map(|e| e.id)
+            .map(|e| e.id.to_owned())
             .collect()
     }
 
     #[test]
-    fn duplicate_names_use_numbers_without_exposing_ids() {
-        let mut items = tools(&Options::default(), 1);
-        items[0].title = "测试回显".into();
-        assert_eq!(items[0].home_action(), "打开 测试回显");
-        items[0].number = Some(2);
-        assert_eq!(items[0].home_action(), "打开 测试回显 #2");
-        items[0].id = plugins::NOTES.id.into();
-        assert_eq!(items[0].home_action(), "新建便签");
-        assert!(items[0].matches("新建"));
+    fn home_actions_use_registered_labels_and_search_terms() {
+        assert_eq!(plugins::CAPTURE.home_action(), "打开 截图");
+        assert_eq!(plugins::NOTES.home_action(), "新建便签");
+        assert!(plugins::NOTES.matches("新建"));
+        assert!(plugins::CAPTURE.matches("录屏"));
     }
 
     #[test]

@@ -531,7 +531,7 @@ mod tests {
                 Rect::new(-16, 424, 0, 440),
                 v,
             ] {
-                let bar = Bar::place(&scene, m, r, Point::new(r.x, r.y), false);
+                let bar = Bar::place(&scene, m, r, Point::new(r.x, r.y), false, Mode::Video);
                 for at in [None, Some((-350., -50.)), Some((1000., 600.))] {
                     for height in [60., 84., 108., 220.] {
                         let (x, y, w, h) = place(&bar, v, m, at, height);

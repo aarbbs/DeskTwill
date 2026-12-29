@@ -39,6 +39,7 @@ impl Overlay {
             return;
         }
         let owner = native::hwnd(w);
+        self.crop.cancel();
         let desktop = s.desktop;
         self.selection.chosen = Some(r);
         self.error = None;
@@ -62,14 +63,15 @@ impl Overlay {
                     return;
                 }
                 let shown = native::show_overlay(owner, desktop);
+                let snap = Arc::make_mut(&mut this.snap);
                 let changed = shown
                     .and(result)
-                    .and_then(|pixels| this.snap.bitmap.blit(desktop, &pixels, r, r));
+                    .and_then(|pixels| snap.bitmap.blit(desktop, &pixels, r, r));
                 if changed.is_ok() {
                     this.attempted = None;
-                    this.snap.composed.retain(|a| a.intersection(r) != Some(*a));
-                    this.snap.composed.push(r);
-                    let image = render_bitmap(this.snap.bitmap.clone());
+                    snap.composed.retain(|a| a.intersection(r) != Some(*a));
+                    snap.composed.push(r);
+                    let image = render_bitmap(snap.bitmap.clone());
                     let _ = w.drop_image(std::mem::replace(&mut this.image, image));
                     this.rendered = None;
                     if let Some(p) = this.preview.take() {

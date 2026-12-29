@@ -13,8 +13,11 @@ use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 pub const MAX_PIXELS: u64 = 16_000_000;
 pub const MAX_TEXT: usize = 1024 * 1024;
 pub const HISTORY_LIMIT: i64 = 500;
+mod classify;
 mod history;
+mod privacy;
 pub use history::{Impact, MAX_HISTORY, MIB, Usage};
+pub use privacy::{Guard, Session, valid_account};
 
 #[derive(Default)]
 pub struct SearchCache {
@@ -166,6 +169,9 @@ pub enum Filter {
     All,
     Text,
     Images,
+    Code,
+    Links,
+    Private,
     Notes,
 }
 
@@ -179,28 +185,16 @@ pub struct Entry {
     pub title: String,
     pub time: String,
     pub thumbnail: Option<Bitmap>,
+    pub protected: bool,
 }
 
-pub struct Store(Connection, std::cell::OnceCell<Vec<u8>>);
+pub struct Store(Connection, std::cell::OnceCell<Vec<u8>>, Session);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginRelease {
     pub version: String,
     pub published: String,
     pub changes: String,
-    pub installed_on: Option<String>,
-    pub was_installed: bool,
-    pub sequence: Option<u32>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseNote {
-    pub sequence: u32,
-    pub version: semver::Version,
-    pub published: String,
-    pub changes: String,
-    pub sha256: String,
 }
 
 impl Store {
@@ -245,42 +239,35 @@ impl Store {
         if !tx.column_exists(None, "clips", "recency")? {
             tx.execute_batch("ALTER TABLE clips ADD COLUMN recency INTEGER NOT NULL DEFAULT 0;")?;
         }
+        if !tx.column_exists(None, "clips", "kind")? {
+            tx.execute_batch("ALTER TABLE clips ADD COLUMN kind TEXT NOT NULL DEFAULT '';")?;
+        }
         // Include image dimensions in the ordered index so search never reads
         // image blobs. Upgrade the index once on profiles created before this change.
         if tx.query_row(
             "SELECT count(*) FROM pragma_index_info('recent_clips')",
             [],
             |r| r.get::<_, i64>(0),
-        )? == 2
+        )? != 5
         {
-            tx.execute_batch("DROP INDEX recent_clips")?;
+            tx.execute_batch("DROP INDEX IF EXISTS recent_clips")?;
         }
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS recent_clips ON clips(recency DESC, id DESC, width, height);
-             CREATE TABLE IF NOT EXISTS plugin_packages (
-                 id TEXT PRIMARY KEY, version TEXT NOT NULL, manifest TEXT NOT NULL,
-                 module BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
-             );
+            "CREATE INDEX IF NOT EXISTS recent_clips ON clips(recency DESC, id DESC, width, height, kind);
+             CREATE TRIGGER IF NOT EXISTS clip_annotated AFTER UPDATE OF preview ON clips BEGIN
+                 UPDATE clip_capacity SET bytes=bytes+length(new.preview)-length(old.preview) WHERE image=0;
+             END;
              CREATE TABLE IF NOT EXISTS plugin_releases (
                  id TEXT NOT NULL, version TEXT NOT NULL, published TEXT NOT NULL,
-                 changes TEXT NOT NULL, installed_at INTEGER, was_installed INTEGER NOT NULL DEFAULT 1,
-                 sequence INTEGER, PRIMARY KEY(id, version)
+                 changes TEXT NOT NULL, PRIMARY KEY(id, version)
              );
              CREATE TABLE IF NOT EXISTS app_options (
             name TEXT PRIMARY KEY, value TEXT NOT NULL
         );",
         )?;
-        // The earlier table contained only real local installs, even for legacy
-        // packages whose installation dates were unknown.
-        if !tx.column_exists(None, "plugin_releases", "was_installed")? {
-            tx.execute_batch(
-                "ALTER TABLE plugin_releases ADD COLUMN was_installed INTEGER NOT NULL DEFAULT 1;
-                 ALTER TABLE plugin_releases ADD COLUMN sequence INTEGER;",
-            )?;
-        }
         history::initialize(&tx)?;
         tx.commit()?;
-        Ok(Self(db, Default::default()))
+        Ok(Self(db, Default::default(), Session::default()))
     }
 
     pub fn option(&self, name: &str) -> Result<Option<String>> {
@@ -304,25 +291,7 @@ impl Store {
         Self::read_limit(&self.0, false)
     }
 
-    // Keep code out of the startup query. No per-plugin paths or file extraction.
-    pub fn packages(&self) -> Result<Vec<(String, String, String, bool)>> {
-        let mut query = self
-            .0
-            .prepare("SELECT id,version,manifest,enabled FROM plugin_packages")?;
-        Ok(query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn module(&self, id: &str, version: &str) -> Result<Vec<u8>> {
-        Ok(self.0.query_row(
-            "SELECT module FROM plugin_packages WHERE id=?1 AND version=?2 AND enabled AND length(module)<=1048576",
-            [id, version], |r| r.get(0),
-        )?)
-    }
-
-    // Backfill the installed manifest on migration. Built-in tools also keep their
-    // release notes across host upgrades. Never invent an installation timestamp.
+    // Keep local release notes across upgrades even for disabled plugins.
     pub fn remember_release(
         &self,
         id: &str,
@@ -338,17 +307,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn needs_history(&self, id: &str, version: &str) -> Result<bool> {
-        Ok(self.0.query_row(
-            "SELECT sequence IS NULL FROM plugin_releases WHERE id=?1 AND version=?2",
-            [id, version],
-            |row| row.get(0),
-        )?)
-    }
-
     pub fn plugin_history(&self, id: &str) -> Result<Vec<PluginRelease>> {
         let mut query = self.0.prepare(
-            "SELECT version,published,changes,date(installed_at,'unixepoch','localtime'),was_installed,sequence
+            "SELECT version,published,changes
              FROM plugin_releases WHERE id=?1",
         )?;
         let mut releases = query
@@ -357,106 +318,11 @@ impl Store {
                     version: row.get(0)?,
                     published: row.get(1)?,
                     changes: row.get(2)?,
-                    installed_on: row.get(3)?,
-                    was_installed: row.get(4)?,
-                    sequence: row.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         releases.sort_by_cached_key(|r| std::cmp::Reverse(semver::Version::parse(&r.version).ok()));
         Ok(releases)
-    }
-
-    fn write_releases(
-        tx: &rusqlite::Transaction<'_>,
-        id: &str,
-        notes: &[ReleaseNote],
-        installing: bool,
-    ) -> Result<()> {
-        // Never turn a downloaded note into an install event. Preserve the
-        // original snapshot and timestamp on repeated imports and reinstalls.
-        let mut insert = tx.prepare(
-            "INSERT INTO plugin_releases(id,version,published,changes,sequence,was_installed,installed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?6 THEN unixepoch() END)
-             ON CONFLICT(id,version) DO UPDATE SET
-                sequence=excluded.sequence,
-                installed_at=CASE WHEN was_installed THEN installed_at ELSE excluded.installed_at END,
-                was_installed=max(was_installed,excluded.was_installed)
-             WHERE sequence IS NULL OR (excluded.was_installed AND NOT was_installed)"
-        )?;
-        for (index, note) in notes.iter().enumerate() {
-            let installed = installing && index + 1 == notes.len();
-            insert.execute(params![
-                id,
-                note.version.to_string(),
-                note.published,
-                note.changes,
-                note.sequence,
-                installed
-            ])?;
-        }
-        Ok(())
-    }
-
-    pub fn complete_history(&self, id: &str, notes: &[ReleaseNote]) -> Result<()> {
-        let version = notes.last().context("没有更新日志")?.version.to_string();
-        let tx = self.0.unchecked_transaction()?;
-        ensure!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM plugin_packages WHERE id=?1 AND version=?2)",
-            params![id, version],
-            |row| row.get::<_, bool>(0)
-        )?);
-        Self::write_releases(&tx, id, notes, false)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    // The validated module, manifest and entire release history commit together.
-    // Don't resurrect an uninstall or overwrite a concurrent upgrade.
-    pub fn install_package(
-        &self,
-        id: &str,
-        notes: &[ReleaseNote],
-        manifest: &str,
-        module: &[u8],
-        previous: Option<&str>,
-    ) -> Result<()> {
-        let version = notes.last().context("没有更新日志")?.version.to_string();
-        let tx = self.0.unchecked_transaction()?;
-        if let Some(old) = previous {
-            ensure!(tx.execute(
-                "UPDATE plugin_packages SET version=?2,manifest=?3,module=?4 WHERE id=?1 AND version=?5",
-                params![id, version, manifest, module, old],
-            )? == 1);
-        } else {
-            tx.execute(
-                "INSERT INTO plugin_packages(id,version,manifest,module) VALUES(?1,?2,?3,?4)",
-                params![id, version, manifest, module],
-            )?;
-        }
-        Self::write_releases(&tx, id, notes, true)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn set_package_enabled(&self, id: &str, enabled: bool) -> Result<()> {
-        ensure!(
-            self.0.execute(
-                "UPDATE plugin_packages SET enabled=?2 WHERE id=?1",
-                params![id, enabled]
-            )? == 1
-        );
-        Ok(())
-    }
-
-    pub fn uninstall_package(&self, id: &str, version: &str) -> Result<()> {
-        ensure!(
-            self.0.execute(
-                "DELETE FROM plugin_packages WHERE id=?1 AND version=?2",
-                [id, version]
-            )? == 1
-        );
-        Ok(())
     }
 
     fn read_limit(conn: &Connection, image: bool) -> Result<i64> {
@@ -483,12 +349,16 @@ impl Store {
             "UPDATE preferences SET enabled=?1, generation=generation+1",
             [enabled],
         )?;
+        if !enabled {
+            self.2.clear();
+        }
         Ok(())
     }
 
     pub fn clear(&mut self) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute_batch("UPDATE preferences SET generation=generation+1; DELETE FROM clips;")?;
+        self.2.clear();
         tx.commit()?;
         Ok(())
     }
@@ -511,18 +381,50 @@ impl Store {
     }
 
     // A sequence captured before pause/clear may still be encoding on another thread.
+    #[cfg(test)]
     pub fn record(&mut self, generation: i64, clip: Clip) -> Result<bool> {
+        self.record_source(generation, clip, "位图")
+    }
+
+    pub fn record_source(
+        &mut self,
+        generation: i64,
+        clip: Clip,
+        source: &'static str,
+    ) -> Result<bool> {
+        let kind;
         let (data, preview, w, h) = match clip {
             Clip::Text(text) => {
                 ensure!(text.len() <= MAX_TEXT);
                 if text.trim().is_empty() {
                     return Ok(false);
                 }
-                let preview =
-                    text.as_bytes()[..text.floor_char_boundary(256.min(text.len()))].to_owned();
+                kind = classify::classify(&text);
+                if classify::guarded(kind) && kind != classify::PERSONAL {
+                    let blob = protect(text.as_bytes(), true)?;
+                    // Serialize with pause / clear before publishing in memory.
+                    let tx = self
+                        .0
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if !tx.query_row(
+                        "SELECT enabled AND generation=?1 FROM preferences",
+                        [generation],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Ok(false);
+                    }
+                    self.2.push(kind, blob);
+                    return Ok(true);
+                }
+                let preview = if kind == classify::PERSONAL {
+                    b"******".to_vec()
+                } else {
+                    text.as_bytes()[..text.floor_char_boundary(256.min(text.len()))].to_owned()
+                };
                 (text.into_bytes(), preview, 0, 0)
             }
             Clip::Image(image) => {
+                kind = source;
                 let (w, h) = (image.width, image.height);
                 ensure!(w > 0 && h > 0 && w as u64 * h as u64 <= MAX_PIXELS);
                 let mut rgba = image::RgbaImage::from_raw(w, h, image.bytes)
@@ -560,26 +462,33 @@ impl Store {
         }
         let existing = {
             let mut candidates=tx.prepare_cached(
-                "SELECT id,payload FROM clips WHERE (tag=?1 OR tag IS NULL) AND width=?2 AND height=?3 ORDER BY recency DESC,id DESC")?;
+                "SELECT id,payload,kind FROM clips WHERE (tag=?1 OR tag IS NULL) AND width=?2 AND height=?3 ORDER BY recency DESC,id DESC")?;
             let mut rows = candidates.query(params![tag, w, h])?;
             let mut found = None;
             while let Some(row) = rows.next()? {
                 if protect(row.get_ref(1)?.as_blob()?, false).is_ok_and(|old| old == data) {
-                    found = Some(row.get::<_, i64>(0)?);
+                    let previous = row.get_ref(2)?.as_str()?;
+                    found = Some((
+                        row.get::<_, i64>(0)?,
+                        previous != kind && previous != classify::MARKED,
+                    ));
                     break;
                 }
             }
             found
         };
-        let changed = if let Some(id) = existing {
-            Self::promote(&tx, id)?
+        let changed = if let Some((id, updated)) = existing {
+            if updated {
+                tx.execute("UPDATE clips SET kind=?2 WHERE id=?1", params![id, kind])?;
+            }
+            Self::promote(&tx, id)? || updated
         } else {
             let payload = protect(&data, true)?;
             let preview = protect(&preview, true)?;
             tx.execute(
-                "INSERT INTO clips(payload,preview,width,height,recency,tag)
-                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(recency),0)+1 FROM clips),?5)",
-                params![payload, preview, w, h, tag],
+                "INSERT INTO clips(payload,preview,width,height,recency,tag,kind)
+                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(recency),0)+1 FROM clips),?5,?6)",
+                params![payload, preview, w, h, tag, kind],
             )?;
             Self::trim(&tx, w > 0, Self::read_limit(&tx, w > 0)?)?;
             true
@@ -604,6 +513,7 @@ impl Store {
     ) -> Result<Vec<EntryKey>> {
         let needle = query.trim().to_lowercase();
         let searching = !needle.is_empty();
+        let classified = matches!(filter, Filter::Private | Filter::Links | Filter::Code);
         let sql = if filter == Filter::Notes {
             let columns = if searching { ",body,0,0" } else { "" };
             format!(
@@ -612,15 +522,23 @@ impl Store {
         } else {
             let condition = match filter {
                 Filter::Images => "WHERE width>0",
-                Filter::Text => "WHERE width=0",
+                Filter::Text | Filter::Private | Filter::Links | Filter::Code => "WHERE width=0",
                 _ => "",
             };
-            let columns = if searching { ",NULL,width,height" } else { "" };
+            let columns = if searching || classified {
+                ",kind,width,height"
+            } else {
+                ""
+            };
             format!("SELECT id,0{columns} FROM clips {condition} ORDER BY recency DESC, id DESC")
         };
         let mut statement = self.0.prepare_cached(&sql)?;
         let mut rows = statement.query([])?;
-        let mut keys = Vec::new();
+        let mut keys = if matches!(filter, Filter::All | Filter::Text | Filter::Private) {
+            self.2.keys(&needle)
+        } else {
+            Vec::new()
+        };
         let mut batch = Vec::new();
         let mut bytes = 0;
         let mut pool = None;
@@ -633,12 +551,35 @@ impl Store {
                 id: row.get(0)?,
                 pinned: row.get(1)?,
             };
+            let mut private_hit = None;
+            if (classified || searching) && filter != Filter::Notes {
+                let kind = row.get_ref(2)?.as_str()?;
+                let kind = if kind.is_empty() && row.get::<_, u32>(3)? == 0 {
+                    self.old_kind(key.id)?
+                } else {
+                    kind
+                };
+                let private = classify::guarded(kind);
+                if match filter {
+                    Filter::Private => !private,
+                    Filter::Links => kind != classify::LINK,
+                    Filter::Code => !kind.starts_with("code:"),
+                    _ => false,
+                } {
+                    continue;
+                }
+                if searching && private {
+                    private_hit = Some(classify::label(kind).contains(&needle));
+                }
+            }
             if !searching {
                 keys.push(key);
                 continue;
             }
             let width: u32 = row.get(3)?;
-            let item = if width != 0 {
+            let item = if let Some(hit) = private_hit {
+                Pending::Matched(hit)
+            } else if width != 0 {
                 Pending::Matched(
                     format!("图片  {width} × {}", row.get::<_, u32>(4)?).contains(&needle),
                 )
@@ -669,17 +610,35 @@ impl Store {
     }
 
     pub fn preview(&self, filter: Filter, id: i64) -> Result<Entry> {
+        if id < 0 {
+            return self.temporary_preview(id);
+        }
         let sql = if filter == Filter::Notes {
-            "SELECT body,0,0,strftime('%m-%d %H:%M',updated,'unixepoch','localtime') FROM notes WHERE id=?1"
+            "SELECT body,0,0,strftime('%m-%d %H:%M',updated,'unixepoch','localtime'),'' FROM notes WHERE id=?1"
         } else {
-            "SELECT preview,width,height,strftime('%m-%d %H:%M',created,'unixepoch','localtime') FROM clips WHERE id=?1"
+            "SELECT preview,width,height,strftime('%m-%d %H:%M',created,'unixepoch','localtime'),kind FROM clips WHERE id=?1"
         };
         let mut statement = self.0.prepare_cached(sql)?;
         let mut rows = statement.query([id])?;
         let row = rows.next()?.context("记录已删除")?;
-        let bytes = protect(row.get_ref(0)?.as_blob()?, false)?;
         let width: u32 = row.get(1)?;
         let height: u32 = row.get(2)?;
+        let kind = row.get_ref(4)?.as_str()?;
+        let kind = if filter != Filter::Notes && kind.is_empty() && width == 0 {
+            self.old_kind(id)?
+        } else {
+            kind
+        };
+        let stamp: String = row.get(3)?;
+        if classify::guarded(kind) {
+            return Ok(Entry {
+                title: format!("{} · ••••••", classify::label(kind)),
+                time: stamp,
+                thumbnail: None,
+                protected: true,
+            });
+        }
+        let bytes = protect(row.get_ref(0)?.as_blob()?, false)?;
         let (title, thumbnail) = if width == 0 {
             let mut title = String::new();
             for word in std::str::from_utf8(&bytes)?.split_whitespace() {
@@ -706,8 +665,13 @@ impl Store {
         };
         Ok(Entry {
             title,
-            time: row.get(3)?,
+            time: if filter == Filter::Notes {
+                stamp
+            } else {
+                format!("{} · {stamp}", classify::label(kind))
+            },
             thumbnail,
+            protected: false,
         })
     }
 
@@ -717,22 +681,21 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.busy_timeout(Duration::from_millis(500))?;
-        Ok(Self(db, Default::default()))
-    }
-
-    pub fn load_clip(dir: &Path, id: i64) -> Result<Clip> {
-        Self::reader(dir)?.clip(id)
+        Ok(Self(db, Default::default(), Session::default()))
     }
 
     pub fn clip(&self, id: i64) -> Result<Clip> {
-        let (data, w, h): (Vec<u8>, u32, u32) = self.0.query_row(
-            "SELECT payload,width,height FROM clips WHERE id=?1",
+        let (data, w, h, kind): (Vec<u8>, u32, u32, String) = self.0.query_row(
+            "SELECT payload,width,height,kind FROM clips WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        ensure!(!classify::guarded(&kind));
         let data = protect(&data, false)?;
         if w == 0 {
-            Ok(Clip::Text(String::from_utf8(data)?))
+            let text = String::from_utf8(data)?;
+            ensure!(!kind.is_empty() || !classify::guarded(classify::classify(&text)));
+            Ok(Clip::Text(text))
         } else {
             ensure!(w as u64 * h as u64 <= MAX_PIXELS);
             let mut image =
@@ -784,6 +747,10 @@ impl Store {
     }
 
     pub fn delete(&self, notes: bool, id: i64) -> Result<()> {
+        if !notes && id < 0 {
+            self.2.remove(id);
+            return Ok(());
+        }
         self.0.execute(
             if notes {
                 "DELETE FROM notes WHERE id=?1"
@@ -819,48 +786,43 @@ mod tests {
     }
 
     #[test]
-    fn failed_release_note_rolls_back_the_entire_plugin_update() -> Result<()> {
+    fn opening_a_profile_leaves_retired_plugin_storage_untouched() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Store::open(dir.path())?;
-        let manifest = r#"{"published":"2026-12-28","changes":"首次发布"}"#;
-        let note = |patch| ReleaseNote {
-            sequence: patch as u32 + 1,
-            version: semver::Version::new(1, 0, patch),
-            published: "2026-12-28".into(),
-            changes: "发布说明".into(),
-            sha256: "f".repeat(64),
-        };
-        db.install_package("test", &[note(0)], manifest, b"old", None)?;
+        // A fresh profile does not create the retired table. Simulate a previous
+        // install with an opaque payload, then reopen and save a local release.
         db.0.execute_batch(
-            "CREATE TRIGGER refuse_log BEFORE INSERT ON plugin_releases WHEN NEW.version='1.0.2'
-            BEGIN SELECT RAISE(ABORT,'log write failed'); END;",
+            "CREATE TABLE plugin_packages (id TEXT PRIMARY KEY, module BLOB NOT NULL);
+             INSERT INTO plugin_packages VALUES ('old', x'012345');",
         )?;
-        assert!(
-            db.install_package(
-                "test",
-                &[note(0), note(1), note(2)],
-                manifest,
-                b"new",
-                Some("1.0.0")
-            )
-            .is_err()
-        );
-        assert!(
-            db.install_package(
-                "second",
-                &[note(0), note(1), note(2)],
-                manifest,
-                b"new",
-                None
-            )
-            .is_err()
-        );
-        assert_eq!(db.packages()?.len(), 1);
-        assert_eq!(db.module("test", "1.0.0")?, b"old");
-        let log = db.plugin_history("test")?;
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].version, "1.0.0");
-        assert!(db.plugin_history("second")?.is_empty());
+        let note = db.save_note(None, "保留这条便签")?;
+        drop(db);
+        let db = Store::open(dir.path())?;
+        db.remember_release("clipboard", "1.2.0", "2026-12-29", "更新")?;
+        let payload: Vec<u8> = db.0.query_row(
+            "SELECT module FROM plugin_packages WHERE id='old'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(payload, [0x01, 0x23, 0x45]);
+        assert_eq!(db.note(note)?, "保留这条便签");
+        Ok(())
+    }
+
+    #[test]
+    fn local_plugin_history_survives_reopen_and_keeps_original_notes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path())?;
+        db.remember_release("notes", "1.0.9", "2026-12-28", "首次发布")?;
+        db.remember_release("notes", "1.0.10", "2026-12-29", "更新")?;
+        db.remember_release("notes", "1.0.9", "2026-12-29", "重复写入")?;
+        drop(db);
+        let db = Store::open(dir.path())?;
+        let log = db.plugin_history("notes")?;
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].version, "1.0.10");
+        assert_eq!(log[1].changes, "首次发布");
+        assert!(db.plugin_history("clipboard")?.is_empty());
         Ok(())
     }
 
@@ -1095,4 +1057,4 @@ mod tests {
     }
 }
 #[cfg(test)]
-pub(crate) mod lab;
+mod lab;

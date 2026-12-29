@@ -16,6 +16,7 @@ impl Overlay {
         if self.mode == mode {
             return;
         }
+        self.crop.cancel();
         self.editor.finish();
         self.editor.tool = Tool::Select;
         self.studio.reset();
@@ -43,7 +44,7 @@ impl Overlay {
         if self.handle_offset.is_none()
             && let Some(r) = self.selection.chosen
         {
-            let bar = Bar::place(&self.snap.scene, m, r, self.anchor, self.flipped);
+            let bar = Bar::place(&self.snap.scene, m, r, self.anchor, self.flipped, self.mode);
             let (a, b) = bar.occupied(
                 self.mode == Mode::Video
                     || (self.mode == Mode::Shot && self.editor.tool != Tool::Select),

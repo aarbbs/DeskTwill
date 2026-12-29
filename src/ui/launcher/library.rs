@@ -5,12 +5,13 @@ use super::{
 };
 use crate::{
     clipboard,
-    store::{Clip, Entry, EntryKey, Store},
+    store::{Clip, Entry, EntryKey, Guard, Store},
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{RenderImage, ScrollStrategy, Stateful, UniformListScrollHandle, img, uniform_list};
 use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 use windows_sys::Win32::Foundation::HWND;
+mod private;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -29,6 +30,10 @@ pub(super) enum Command {
     New,
     Edit(i64),
     Preview(i64),
+    Reveal(i64),
+    Account(i64),
+    SaveAccount(i64),
+    Conceal,
     FromClip(i64),
     Copy(i64),
     CopyDraft,
@@ -52,6 +57,12 @@ struct Row {
 enum PreviewContent {
     Text(Box<Field>),
     Image(Arc<RenderImage>),
+    Private(Guard),
+}
+
+enum Loaded {
+    Public(Clip),
+    Private(Guard),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,7 +86,6 @@ pub(super) struct Library {
     pub(super) section: Section,
     pub(super) return_to: Section,
     // A scratch buffer never participates in note autosave or search.
-    pub(super) tool: tool::Tool,
     pub(super) tool_query: Field,
     pub(super) home_scroll: gpui::ScrollHandle,
     pub(super) workspace_scroll: gpui::ScrollHandle,
@@ -91,6 +101,10 @@ pub(super) struct Library {
     pub(super) draft: Option<Draft>,
     save_failed: bool,
     preview: Option<(i64, PreviewContent)>,
+    revealed: Option<private::Reveal>,
+    pub(super) account: Option<Box<Field>>,
+    previous_account: Option<String>,
+    expiry: Option<Task<()>>,
     loading: Option<Task<()>>,
     search_task: Option<Task<()>>,
     search_cache: Arc<std::sync::Mutex<crate::store::SearchCache>>,
@@ -100,6 +114,11 @@ pub(super) struct Library {
 }
 
 impl Library {
+    #[cfg(all(test, feature = "visual-tests"))]
+    pub(super) fn masked_preview(&self) -> bool {
+        self.revealed.is_none() && matches!(self.preview, Some((_, PreviewContent::Private(_))))
+    }
+
     #[cfg(all(test, feature = "visual-tests"))]
     pub(super) fn scrolling_notes(&self) -> bool {
         self.section == Section::Notes && self.keys.len() > 10
@@ -152,6 +171,7 @@ impl Library {
             let (tx, rx) = async_channel::bounded(1);
             self.listener = Some(clipboard::Listener::start(
                 self.dir.clone().context("没有数据目录")?,
+                self.database()?.session(),
                 tx,
             )?);
             _cx.spawn(async move |view, cx| {
@@ -166,6 +186,7 @@ impl Library {
                             if !library.recording {
                                 return;
                             }
+                            library.schedule_expiry(cx);
                             if let Ok(db) = library.database() {
                                 this.settings.refresh_usage(db);
                             }
@@ -230,6 +251,7 @@ impl Library {
             self.search_cache = Default::default();
         }
         let cache = self.search_cache.clone();
+        let session = self.db.as_ref().map(Store::session).unwrap_or_default();
         self.search_task = Some(cx.spawn(async move |view, cx| {
             if !query.is_empty() {
                 cx.background_executor()
@@ -242,6 +264,7 @@ impl Library {
             cx.background_executor()
                 .spawn(async move {
                     let result = Store::reader(&dir).and_then(|db| {
+                        let db = db.with_session(session);
                         let mut search = cache.lock().map_err(|_| anyhow::anyhow!("搜索不可用"))?;
                         db.search(
                             filter,
@@ -289,11 +312,12 @@ impl Library {
             return;
         }
         self.preview_range = range;
+        let session = self.db.as_ref().map(Store::session).unwrap_or_default();
         self.preview_task = Some(cx.spawn(async move |view, cx| {
             let rows = cx
                 .background_executor()
                 .spawn(async move {
-                    let db = Store::reader(&dir).ok();
+                    let db = Store::reader(&dir).ok().map(|db| db.with_session(session));
                     pending
                         .into_iter()
                         .map(|(i, id)| {
@@ -304,6 +328,7 @@ impl Library {
                                     title: "无法读取此记录".into(),
                                     time: String::new(),
                                     thumbnail: None,
+                                    protected: false,
                                 });
                             (i, id, item)
                         })
@@ -378,6 +403,7 @@ impl Library {
     fn load(&mut self, id: i64, copy_to: Option<HWND>, cx: &mut Context<Launcher>) -> Result<()> {
         let dir = self.dir.clone().context("没有数据目录")?;
         let preview = copy_to.is_none();
+        let session = self.database()?.session();
         self.notice = Some((
             if preview {
                 "正在加载预览…"
@@ -390,7 +416,11 @@ impl Library {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut clip = Store::load_clip(&dir, id)?;
+                    let db = Store::reader(&dir)?.with_session(session);
+                    if let Some(guard) = db.guard(id)? {
+                        return Ok(Loaded::Private(guard));
+                    }
+                    let mut clip = db.clip(id)?;
                     if preview
                         && let Clip::Image(image) = &mut clip
                         && (image.width > 900 || image.height > 520)
@@ -407,13 +437,17 @@ impl Library {
                         (image.width, image.height) = small.dimensions();
                         image.bytes = small.into_raw();
                     }
-                    Ok::<_, anyhow::Error>(clip)
+                    Ok::<_, anyhow::Error>(Loaded::Public(clip))
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 let data = &mut this.library;
                 data.notice = match result {
-                    Ok(clip) if preview => {
+                    Ok(Loaded::Private(guard)) => {
+                        data.preview = Some((id, PreviewContent::Private(guard)));
+                        None
+                    }
+                    Ok(Loaded::Public(clip)) if preview => {
                         let content = match clip {
                             Clip::Image(image) => {
                                 PreviewContent::Image(super::super::overlay::render_bitmap(image))
@@ -425,7 +459,9 @@ impl Library {
                         data.preview = Some((id, content));
                         None
                     }
-                    Ok(clip) => Some(data.copy_entry(id, copy_to.unwrap(), clip, cx)),
+                    Ok(Loaded::Public(clip)) => {
+                        Some(data.copy_entry(id, copy_to.unwrap(), clip, cx))
+                    }
                     Err(_) => Some(("无法读取此记录，请刷新列表", true)),
                 };
                 cx.notify();
@@ -459,9 +495,11 @@ impl Library {
     }
 
     pub(super) fn has_history(&self) -> bool {
-        self.database()
-            .and_then(|db| db.excess(0))
-            .is_ok_and(|n| n > 0)
+        self.temporary_count() > 0
+            || self
+                .database()
+                .and_then(|db| db.excess(0))
+                .is_ok_and(|n| n > 0)
     }
 
     pub(super) fn confirmation(&self) -> prompts::Confirmation {
@@ -477,7 +515,7 @@ impl Library {
             Confirm::Enable => (
                 "开启剪贴板历史？",
                 format!(
-                    "运行时在本机加密保存新复制的文字和图片，文字最多 {} 条，图片最多 {} 条。可能包含密码或验证码，随时可以暂停或清空。",
+                    "本机加密保存文字 {} 条、图片 {} 条。识别出的验证码暂存 3 分钟，密码和令牌暂存 15 分钟。识别可能遗漏，复制敏感内容前请暂停。",
                     self.limit(),
                     self.database()
                         .and_then(|db| db.category_usage(true))
@@ -517,6 +555,7 @@ impl Library {
     pub(super) fn after_trim(&mut self, clear: bool, cx: &mut Context<Launcher>) {
         if clear {
             self.skipped = None;
+            self.expiry = None;
         }
         self.search_cache = Default::default();
         if self.section == Section::History {
@@ -558,6 +597,13 @@ impl Library {
                 self.listener = None;
             }
             self.recording = false;
+            self.expiry = None;
+            self.conceal();
+            if self.section == Section::History {
+                self.clear_preview(cx);
+                self.release_rows(cx);
+                self.reload(cx);
+            }
         }
         Ok(())
     }
@@ -572,8 +618,8 @@ impl Library {
         &mut self.queries[n]
     }
     pub(super) fn input(&self) -> Option<&Field> {
-        if self.section == Section::Tool {
-            Some(&self.tool.input)
+        if self.account.is_some() {
+            self.account.as_deref()
         } else if self.searching {
             Some(if self.section == Section::Home {
                 &self.tool_query
@@ -585,8 +631,8 @@ impl Library {
         }
     }
     pub(super) fn input_mut(&mut self) -> Option<&mut Field> {
-        if self.section == Section::Tool {
-            Some(&mut self.tool.input)
+        if self.account.is_some() {
+            self.account.as_deref_mut()
         } else if self.searching {
             Some(self.query_mut())
         } else {
@@ -595,7 +641,7 @@ impl Library {
     }
     // A read-only preview receives pointer selection, never text input or IME.
     pub(super) fn pointer_field_mut(&mut self) -> Option<&mut Field> {
-        if self.section == Section::History && !self.searching {
+        if self.section == Section::History && !self.searching && self.account.is_none() {
             if let Some((_, PreviewContent::Text(field))) = &mut self.preview {
                 return Some(field);
             }
@@ -639,6 +685,7 @@ impl Library {
         self.reload(cx);
     }
     fn clear_preview(&mut self, cx: &mut Context<Launcher>) {
+        self.conceal();
         self.loading = None;
         if let Some((_, PreviewContent::Image(img))) = self.preview.take() {
             cx.drop_image(img, None)
@@ -667,6 +714,9 @@ impl Library {
         }
         self.searching = false;
         self.notice = None;
+        if !matches!(cmd, Reveal(_) | SaveAccount(_)) {
+            self.conceal();
+        }
         if self.section.is_library() && matches!(cmd, Go(_) | Back | ExitPlugin | New | FromClip(_))
         {
             self.bookmarks[self.index()] = Some(Bookmark {
@@ -682,14 +732,44 @@ impl Library {
         let notes = self.filter == Filter::Notes;
         self.select_after_load = None;
         match cmd {
+            Conceal => return Ok(()),
+            Reveal(id) => return self.show_private(id, w, cx),
+            Account(id) => {
+                if matches!(&self.preview, Some((current, content)) if *current == id &&
+                    matches!(content, PreviewContent::Text(_) | PreviewContent::Private(Guard { can_label: true, .. })))
+                {
+                    self.previous_account = self.database()?.account(id)?;
+                    self.account = Some(Box::default());
+                }
+                return Ok(());
+            }
+            SaveAccount(id) => return self.save_account(id, cx),
             Back if self.confirm.is_some() => self.confirm = None,
             Back if self.draft.is_some() || self.preview.is_some() => {
                 self.draft = None;
                 self.clear_preview(cx)
             }
-            Go(Section::Home | Section::Market | Section::Tool | Section::Capture)
-            | Back
-            | ExitPlugin => {
+            Go(section) if section.is_library() => {
+                self.clear_preview(cx);
+                self.draft = None;
+                self.section = section;
+                let slot = usize::from(section == Section::Notes);
+                let cursor = self.bookmarks[slot].unwrap_or(Bookmark {
+                    filter: if section == Section::Notes {
+                        Filter::Notes
+                    } else {
+                        Filter::All
+                    },
+                    ..Default::default()
+                });
+                self.filter = cursor.filter;
+                self.release_rows(cx);
+                if self.db.is_none() {
+                    self.connect(prefs, cx)?
+                }
+                self.select_after_load = Some(cursor);
+            }
+            Go(_) | Back | ExitPlugin => {
                 self.clear_preview(cx);
                 self.draft = None;
                 self.section = if let Go(section) = cmd {
@@ -728,26 +808,6 @@ impl Library {
                     ..Default::default()
                 });
             }
-            Go(section) => {
-                self.clear_preview(cx);
-                self.draft = None;
-                self.section = section;
-                let slot = usize::from(section == Section::Notes);
-                let cursor = self.bookmarks[slot].unwrap_or(Bookmark {
-                    filter: if section == Section::Notes {
-                        Filter::Notes
-                    } else {
-                        Filter::All
-                    },
-                    ..Default::default()
-                });
-                self.filter = cursor.filter;
-                self.release_rows(cx);
-                if self.db.is_none() {
-                    self.connect(prefs, cx)?
-                }
-                self.select_after_load = Some(cursor);
-            }
             Open(filter) => {
                 self.clear_preview(cx);
                 self.draft = None;
@@ -765,7 +825,7 @@ impl Library {
             }
             Toggle if self.recording => {
                 self.set_recording(false, cx)?;
-                self.notice = Some(("已暂停，原有记录仍保留", false))
+                self.notice = Some(("已暂停，已清除暂存项，已存历史仍保留", false))
             }
             Toggle => self.confirm = Some(self::Confirm::Enable),
             Clear => self.confirm = Some(self::Confirm::Clear),
@@ -801,6 +861,9 @@ impl Library {
                 let (id, text) = match cmd {
                     Edit(id) => (Some(id), self.database()?.note(id)?),
                     FromClip(id) => {
+                        ensure!(
+                            matches!(&self.preview, Some((current, PreviewContent::Text(_))) if *current == id)
+                        );
                         let text = if let Some(selection) = self.selected_clip(id) {
                             selection.to_owned()
                         } else if let Clip::Text(text) = self.database()?.clip(id)? {
@@ -838,6 +901,10 @@ impl Library {
                 return self.load(id, None, cx);
             }
             Copy(id) => {
+                if matches!(&self.preview, Some((current, PreviewContent::Private(_))) if *current == id)
+                {
+                    return self.copy_private(id, w, cx);
+                }
                 if let Some((current, PreviewContent::Text(field))) = &self.preview
                     && *current == id
                     && let Some(selection) = field.selected()
@@ -913,9 +980,9 @@ impl Launcher {
             Command::New | Command::FromClip(_) => Some(Section::Notes),
             _ => None,
         };
-        if plugins::CATALOG
-            .into_iter()
-            .any(|p| Some(p.section) == target && !p.enabled(&self.prefs))
+        if target
+            .and_then(plugins::for_section)
+            .is_some_and(|p| !p.enabled(&self.prefs))
         {
             return;
         }
@@ -943,12 +1010,8 @@ impl Launcher {
         if previous != self.library.section {
             self.library.return_to = Section::Home;
         }
-        if previous == Section::Tool && self.library.section != Section::Tool {
-            // Sidebar navigation and global shortcuts can also leave the tool.
-            self.library.tool = Default::default();
-        }
         if !failed && matches!(cmd, Command::Go(Section::Market)) {
-            self.enter_market(cx);
+            self.enter_market();
         }
         if failed {
             self.library.notice = Some((
@@ -971,6 +1034,18 @@ impl Launcher {
                 self.library_command(Command::Cancel, w, cx)
             } else if key == "tab" {
                 w.focus_next(cx)
+            }
+            return;
+        }
+        if self.library.account.is_some() {
+            if !e.is_held && !self.library.composing() && matches!(key, "enter" | "escape") {
+                if key == "escape" {
+                    self.library_command(Command::Conceal, w, cx);
+                } else if let Some(id) = self.library.account_target() {
+                    self.library_command(Command::SaveAccount(id), w, cx);
+                }
+            } else {
+                self.editor_key(e, w, cx);
             }
             return;
         }
@@ -1045,6 +1120,29 @@ impl Launcher {
             }
         }
         match key {
+            "escape" if self.library.revealed.is_some() => {
+                self.library_command(Command::Conceal, w, cx)
+            }
+            "up" | "down"
+                if self.library.section == Section::History && !self.library.searching =>
+            {
+                let data = &self.library;
+                let i = data
+                    .preview
+                    .as_ref()
+                    .and_then(|(id, _)| data.keys.iter().position(|k| k.id == *id));
+                let i = i.map_or(0, |i| {
+                    if key == "up" {
+                        i.saturating_sub(1)
+                    } else {
+                        i + 1
+                    }
+                });
+                if let Some(entry) = data.keys.get(i) {
+                    data.scroll[0].scroll_to_item(i, ScrollStrategy::Nearest);
+                    self.library_command(Command::Preview(entry.id), w, cx);
+                }
+            }
             "escape" if self.library.section == Section::Home => {
                 self.library_command(Command::ClearQuery, w, cx)
             }
@@ -1095,7 +1193,13 @@ fn button(
         .justify_center()
         .gap(px(5.))
         .h(px(COMPACT))
-        .px(px(if glyph.is_some() { 7. } else { 11. }))
+        .px(px(if matches!(cmd, Command::Open(_)) {
+            6.
+        } else if glyph.is_some() {
+            7.
+        } else {
+            11.
+        }))
         .rounded(px(8.))
         .text_size(px(13.))
         .action_button(
@@ -1163,6 +1267,8 @@ impl Launcher {
                     stamp.child(img(im.clone()).size(px(36.)).rounded(px(8.)))
                 } else if notes {
                     stamp.child(icon(Icon::Note, 19., p.warning))
+                } else if item.protected {
+                    stamp.child(icon(Icon::Shield, 18., p.warning))
                 } else {
                     stamp.child(icon(Icon::Text, 18., p.accent))
                 };
@@ -1221,17 +1327,13 @@ impl Launcher {
 
     pub(super) fn library_panel(
         &mut self,
+        plugin: &plugins::Plugin,
         viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = palette(cx);
         let panel = div().flex().flex_1().min_w_0().min_h_0();
         let notes = self.library.filter == Filter::Notes;
-        let plugin = if notes {
-            &plugins::NOTES
-        } else {
-            &plugins::CLIPS
-        };
         let top = div().flex().items_center();
         let top = if notes {
             top.child(button("新建便签", None, p.primary, Command::New, cx))
@@ -1249,7 +1351,7 @@ impl Launcher {
                 cx,
             ))
         };
-        let page = self.plugin_frame(plugin.title, plugin.version, top, cx);
+        let page = self.plugin_frame(plugin, top, cx);
         let field = self.field(true, cx);
         let data = &mut self.library;
         let search = div()
@@ -1286,7 +1388,10 @@ impl Launcher {
             for (label, f) in [
                 ("全部", Filter::All),
                 ("文字", Filter::Text),
+                ("代码", Filter::Code),
+                ("链接", Filter::Links),
                 ("图片", Filter::Images),
+                ("隐私", Filter::Private),
             ] {
                 tabs = tabs.child(button(
                     label,
@@ -1301,9 +1406,11 @@ impl Launcher {
                 ))
             }
         }
-        tabs = tabs
-            .child(div().flex_1())
-            .child(format!("{} 条", data.keys.len()));
+        if notes {
+            tabs = tabs
+                .child(div().flex_1())
+                .child(format!("{} 条", data.keys.len()));
+        }
         let scroll = &data.scroll[data.index()];
         let list = div()
             .relative()
@@ -1342,11 +1449,15 @@ impl Launcher {
                     15.,
                     if data.recording { p.success } else { p.muted },
                 ))
-                .child(if data.recording {
-                    "正在记录"
-                } else {
-                    "记录已关闭"
-                });
+                .child(format!(
+                    "{} · {} 条",
+                    if data.recording {
+                        "正在记录"
+                    } else {
+                        "已暂停"
+                    },
+                    data.keys.len()
+                ));
         }
         bottom = bottom.child(div().flex_1()).when_else(
             notes,
@@ -1420,7 +1531,45 @@ impl Launcher {
                 .text_color(rgb(if failed { p.error } else { p.muted }))
                 .child(msg)
         };
-        let detail = if let Some(draft) = &data.draft {
+        let target = data.account_target();
+        #[cfg(test)]
+        crate::ui::smoke::PRIVATE_VISIBLE
+            .store(data.revealed.is_some(), std::sync::atomic::Ordering::SeqCst);
+        let detail = if let Some(field) = &mut data.account {
+            let id = data.preview.as_ref().unwrap().0;
+            let message = if data.previous_account.as_deref() == Some(field.buffer.value().trim()) {
+                "备注未更改"
+            } else if !field.buffer.value().is_empty() && target.is_none() {
+                "请填写单行备注，最多 128 字节"
+            } else if id < 0 {
+                "备注仅随本条暂存，复制时不包含备注"
+            } else {
+                "原记录仍在本机加密保存，保存后隐藏原文并停止全文检索"
+            };
+            pane.child(
+                bar.child(title("标为密码 · 账号备注"))
+                    .child(button("取消", None, p.secondary, Command::Conceal, cx))
+                    .child(button(
+                        "保存",
+                        None,
+                        p.available(p.primary, target.is_some()),
+                        Command::SaveAccount(id),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(20.))
+                    .child(div().h(px(44.)).child(field.render(
+                        Kind::Account,
+                        true,
+                        &self.focus,
+                        cx,
+                    ))),
+            )
+            .child(status(message))
+        } else if let Some(draft) = &data.draft {
             let mut bar = bar.child(title(if draft.id.is_none() {
                 "新建便签"
             } else {
@@ -1473,11 +1622,91 @@ impl Launcher {
                     cx,
                 ));
             pane.child(bar).child(self.editor_panel(cx))
+        } else if let Some((id, PreviewContent::Private(guard))) = &data.preview {
+            let shown = data.revealed.is_some();
+            let bar = bar
+                .child(title("隐私预览"))
+                .child(button(
+                    "删除",
+                    Some(Icon::Trash),
+                    p.dismiss,
+                    Command::Delete(*id),
+                    cx,
+                ))
+                .child(if shown {
+                    button("隐藏", None, p.secondary, Command::Conceal, cx)
+                } else {
+                    button("显示 10 秒", None, p.secondary, Command::Reveal(*id), cx)
+                })
+                .child(button(
+                    if *id < 0 {
+                        "复制一次"
+                    } else {
+                        "复制原文"
+                    },
+                    None,
+                    p.primary,
+                    Command::Copy(*id),
+                    cx,
+                ));
+            let frame = div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .p(px(12.));
+            let panel =
+                if let Some(reveal) = &mut data.revealed {
+                    frame.child(reveal.field.render(Kind::Preview, false, &self.focus, cx))
+                } else {
+                    frame
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .child(icon(Icon::Shield, 30., p.accent))
+                        .child(format!("{}  ·  ••••••", guard.label))
+                        .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(
+                            if *id < 0 {
+                                "仅在内存中暂存，复制成功后移除"
+                            } else {
+                                "本机加密保存，原文不参与搜索"
+                            },
+                        ))
+                        .when(guard.can_label, |s| {
+                            s.child(button(
+                                if guard.has_account {
+                                    "更改账号备注"
+                                } else {
+                                    "补录账号"
+                                },
+                                None,
+                                p.secondary,
+                                Command::Account(*id),
+                                cx,
+                            ))
+                        })
+                };
+            pane.child(bar).child(panel).child(status(if shown {
+                "切换记录、离开窗口或按 Esc 会立即隐藏"
+            } else {
+                "Ctrl + C 复制原文 · 30 秒后尝试清除剪贴板副本"
+            }))
         } else if let Some((id, content)) = &mut data.preview {
             let text = matches!(content, PreviewContent::Text(_));
             let selected = matches!(content, PreviewContent::Text(t) if t.selected().is_some());
             let bar = bar
                 .child(title(if text { "文字预览" } else { "图片预览" }))
+                .when(text, |s| {
+                    s.child(button(
+                        "标为密码并补录账号",
+                        Some(Icon::Shield),
+                        p.quiet,
+                        Command::Account(*id),
+                        cx,
+                    ))
+                })
                 .when(text && plugins::NOTES.enabled(&self.prefs), |s| {
                     s.child(button(
                         if selected {
@@ -1518,6 +1747,7 @@ impl Launcher {
                 .p(px(21.))
                 .overflow_hidden();
             let body = match content {
+                PreviewContent::Private(_) => unreachable!(),
                 PreviewContent::Text(field) => {
                     frame
                         .p(px(12.))

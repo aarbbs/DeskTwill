@@ -1,6 +1,6 @@
 # DeskTwill
 
-Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标注、滚动长图、录屏和本地文字识别，首次安装按截图、便签、剪贴板的顺序启用三个插件，均可卸载和重装。
+Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标注、滚动长图、录屏和本地文字识别，截图、便签和剪贴板默认启用，可分别关闭。
 
 **当前处于测试开发阶段。** Release 用于分发可测试的构建，后续版本可能更改数据格式和插件接口，不保证向后兼容。
 
@@ -19,6 +19,7 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 | 搜索首页插件、打开首项 | `Ctrl+F`、`Enter` |
 | 开始截图 | `Ctrl+Shift+A`，也可在[截图页](docs/screenshots/capture.png)按 `Enter` |
 | 截图取色 | 单按 `Shift` 切换 HEX / RGB，`Ctrl+C` 复制颜色值 |
+| [智能裁剪](docs/guide.md#智能裁剪) | 截图框选后按 `I` 贴合图片边界，再按一次恢复原框 |
 | 滚动长图、录屏、提取文字 | 主窗口 `F2`、`F3`、`F4` |
 | 新建便签、剪贴板历史 | `Ctrl+N`、`Ctrl+H` |
 | 设置 | `Ctrl+,` |
@@ -30,15 +31,17 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 
 [首页](docs/screenshots/launcher-light.png)以小卡片显示全部已启用的插件，键帽旁标明「全局」或「应用内」。点击搜索框或按 `Ctrl+F` 后可按名称或用途[搜索](docs/screenshots/home-search.png)。左侧「截图」集中提供截图、长图、录屏和提取文字。侧栏显示前 4 个未隐藏的插件。在[设置 → 侧栏](docs/screenshots/settings-sidebar.png)拖动手柄或点击箭头排序，拖动时越靠近列表上下边缘，滚动越快。各插件的快捷键和偏好在插件页右上角「插件设置」中调整。
 
-[插件市场](docs/guide.md#插件市场)自动检查目录更新，也可点击「刷新市场」立即检查。安装和升级插件需要手动确认。首页显示插件动态和可更新数量。每个插件都有自己的版本号和[更新日志](docs/screenshots/plugin-history-fresh.png)。首次安装保存截至当前版本的所有发布说明，跨版本更新自动补齐跳过的版本，断网后也能回看。主程序在[设置 → 更新与关于](docs/screenshots/settings-update.png)中管理更新。默认每天检查稳定版，后台下载并校验，手动确认安装。点击该页的[下载与代理](docs/screenshots/settings-network.png)可选主程序下载来源，并设置与市场共用的网络代理。
+在[插件市场](docs/guide.md#插件市场)里可以选择启用哪些功能。所有插件都已内置，随 DeskTwill 更新。每个插件都有自己的版本号，首页提示新动态，点击插件卡片的[更新日志](docs/screenshots/plugin-history.png)即可查看本机保存的说明。
 
-便签、剪贴板历史和偏好保存在 `%LOCALAPPDATA%\DeskTwill`。剪贴板历史只在用户同意后记录，文字默认 500 条，图片默认 100 条，两类可独立设置 1–10000 条。历史仅按条数保留，实际占用随内容大小变化。再次复制相同内容会将原记录移到最前。详见[本机存储与隐私](docs/guide.md#便签与剪贴板历史)。
+在[设置 → 更新与关于](docs/screenshots/settings-update.png)中管理主程序更新。默认每天检查稳定版，后台下载并校验，手动确认安装。点击[下载与代理](docs/screenshots/settings-network.png)可选下载来源和网络代理。
+
+便签、剪贴板历史和偏好保存在 `%LOCALAPPDATA%\DeskTwill`。剪贴板历史只在用户同意后记录，文字默认 500 条，图片默认 100 条，两类可独立设置 1–10000 条。可筛选代码、链接、图片和[隐私记录](docs/screenshots/clip-private.png)。已存历史按条数保留，重复复制普通内容会将原记录移到最前。新识别的验证码仅在内存中加密暂存 3 分钟，密码和令牌暂存 15 分钟。识别可能遗漏。详见[本机存储与隐私](docs/guide.md#便签与剪贴板历史)。
 
 ## 构建和测试
 
 [工具选型与容量规则](docs/tool-architecture.md) · [本机性能对照与自查库](docs/performance.md)
 
-使用 `./build.ps1 -Benchmark` 复测剪贴板和插件宿主。开发时可用 `./build.ps1 -SeedPreview` 创建独立的 10000 条自查库，已有同名库时拒绝覆盖。退出程序后运行 `./dist/DeskTwill.exe --preview` 可进入自查库。直接启动使用常规配置。
+使用 `./build.ps1 -Benchmark` 复测剪贴板历史。开发时可用 `./build.ps1 -SeedPreview` 创建独立的 10000 条自查库，已有同名库时拒绝覆盖。退出程序后运行 `./dist/DeskTwill.exe --preview` 可进入自查库。直接启动使用常规配置。
 
 > 常规检查直接在当前桌面运行，无可见测试窗口。成品启动和自绘色卡在首次显示前定位到主屏工作区左上角，距左、上边缘各 8 个物理像素，宽高均控制在工作区的 40% 以内，不抢焦点。全程避开屏幕中间区域。详见[项目开发规则](AGENTS.md)。
 
@@ -74,8 +77,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.p
 
 `-Smoke` 和 `-Previews` 会自动在左上角用 Windows.Graphics.Capture 检查自绘的 320×180 色卡，不读取桌面或其他应用。单独运行 `build.ps1 -Foreground` 只执行该项。原有的 `-Check -Foreground` 会在常规检查后追加色卡测试。
 
-发布插件后可单独运行 `build.ps1 -CheckMarket`。它使用主程序的下载逻辑匿名读取线上目录、插件包和版本日志，与当前源码目录比对，在临时数据库中验证安装和离线重开。常规测试和界面测试使用本地样例。
-
 启动检查只使用临时数据目录。前台模式按比例限制测试窗口大小，禁用交互、托盘和全局快捷键，以关闭消息退出。正常启动的窗口位置和尺寸保持不变。桌面或窗口位置校验失败时，脚本会报错停止。
 
 ## 工程结构
@@ -84,20 +85,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.p
 | --- | --- |
 | [src](src/) | 取帧、标注、滚动拼接、音视频、OCR 与本地存储 |
 | [src/ui/launcher](src/ui/launcher/) | 主窗口、插件市场、内置插件、引导和设置 |
-| [market](market/) | 独立插件源码、在线目录和版本化的 WebAssembly 包 |
+| [src/ui/launcher/plugins](src/ui/launcher/plugins/) | 各功能的 Rust 插件定义、设置页、快捷键和授权 |
 | [src/ui/overlay](src/ui/overlay/) | 选区、工具栏、录制控制和预览 |
 | [assets](assets/) | 图标、界面资源及 Windows 版本信息 |
-| [scripts](scripts/) | 插件构建、测试桌面与启动检查 |
+| [scripts](scripts/) | 工具链核对、测试桌面与启动检查 |
 | [mcp](mcp/) | 可选的 GPUI 界面自动化工作区 |
 | [docs](docs/) | 使用指南、界面示例与验证记录 |
 
 ### 插件开发与发布
 
-独立插件的第一个接口支持文本输入和文本输出。执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-plugins.ps1 -Stage` 即可生成市场目录、插件包、完整的版本日志和本地离线副本。将插件包、版本日志和目录发布到项目的 `main` 分支后，用户即可刷新下载。构建插件无需重新编译 DeskTwill。详见[插件开发与发布指南](docs/plugins.md)。
+一个功能对应一个 Rust 插件，在[注册表](src/ui/launcher/plugins.rs)中登记，和主程序一起编译、测试及发布。新增插件默认关闭，用户可以在市场中按需开启。关闭插件会停止对应服务和快捷键，保留用户数据。重新启用剪贴板后需单独开启记录。
 
-截图、便签和剪贴板是[原生插件](src/ui/launcher/plugins.rs)。原生实现随主程序编译，安装和卸载在本机完成。卸载保留本机数据，重新启用或安装剪贴板后需单独开启记录。
-
-为原生插件新增敏感操作时，在 `Consent` 中提供有版本的权限标识、用途说明、当前状态和保存回调。引导按顺序询问用户，`reviewed` 只记录已作出选择的权限版本。服务启动仍需检查具体的授权状态。扩大访问范围时应更换权限版本并再次询问。旧版用户主动开启的剪贴板记录沿用原配置。
+参见[插件开发指南](docs/plugins.md)，了解如何注册入口、设置、权限和更新说明。
 
 ## 版本更新
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::annotation::{BLOCKS, FONT_SIZES, MosaicMode, PALETTE, STROKES};
 
+const CROP_WIDTH: f32 = 96.;
+
 // Shared by the shortcut guide, key router and annotation bar.
 pub(in crate::ui) const TOOLS: [(Tool, Icon, &str, &str, &str); 6] = [
     (
@@ -50,6 +52,7 @@ pub(in crate::ui) const TOOLS: [(Tool, Icon, &str, &str, &str); 6] = [
 #[derive(Copy, Clone)]
 enum Control {
     Choose(Tool),
+    Crop,
     Mosaic(MosaicMode),
     Color(u32),
     Size(i32),
@@ -84,7 +87,14 @@ impl Bar {
             (self.y, self.y + self.height + inset)
         }
     }
-    pub(super) fn place(scene: &Scene, m: Mapping, r: Rect, anchor: Point, flip: bool) -> Self {
+    pub(super) fn place(
+        scene: &Scene,
+        m: Mapping,
+        r: Rect,
+        anchor: Point,
+        flip: bool,
+        mode: Mode,
+    ) -> Self {
         let monitor = scene
             .monitors
             .iter()
@@ -104,11 +114,12 @@ impl Bar {
             m.y(monitor.y) + 8.,
             m.y(monitor.bottom) - 8.,
         );
-        let compact = right - left < 478.;
+        let full = 478. + if mode == Mode::Shot { CROP_WIDTH } else { 0. };
+        let compact = right - left < full;
         let (width, height, options) = if compact {
             (246., 86., 88.)
         } else {
-            (478., 48., 50.)
+            (full, 48., 50.)
         };
         let x = (m.x(r.right) - width).clamp(left, (right - width).max(left));
         let below = m.y(r.bottom) + 10.;
@@ -182,6 +193,9 @@ impl Overlay {
     }
 
     fn operate(&mut self, c: Control, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(c, Control::Crop) {
+            self.crop.cancel();
+        }
         self.error = None;
         if self.editor.composing() && !matches!(c, Control::Output(Action::Cancel)) {
             self.error = Some("请先完成输入法选词".into());
@@ -189,6 +203,7 @@ impl Overlay {
             return;
         }
         match c {
+            Control::Crop => return self.smart_crop(false, cx),
             Control::Choose(t) => {
                 self.editor.finish();
                 self.editor.tool = if self.editor.tool == t {
@@ -248,7 +263,12 @@ impl Overlay {
                     .when(matches!(control, Control::Choose(_)), |s| {
                         s.aria_selected(active)
                     })
-                    .w(px(if primary { 76. } else { 36. }))
+                    .w(px(match control {
+                        Control::Output(Action::Copy) => 76.,
+                        Control::Choose(_) | Control::Crop if bar.compact => 32.,
+                        Control::Crop => CROP_WIDTH,
+                        _ => 36.,
+                    }))
                     .h(px(34.))
                     .rounded(px(8.))
                     .flex()
@@ -285,6 +305,22 @@ impl Overlay {
                 .aria_label(label)
                 .aria_keyshortcuts(key),
             );
+            if tool == Tool::Select {
+                let restore = self.crop.original.is_some();
+                let (label, glyph, tip) = if restore {
+                    ("恢复原框", Icon::Restore, "恢复智能裁剪前的选区　I")
+                } else if self.crop.running() {
+                    ("识别中…", Icon::Crop, "正在识别图片边界")
+                } else {
+                    ("智能裁剪", Icon::Crop, "智能裁剪 · 贴合图片边界　I")
+                };
+                tools = tools.child(
+                    button(Control::Crop, glyph, tip, self.crop_enabled(), restore)
+                        .aria_label(label)
+                        .aria_keyshortcuts("I")
+                        .when(!bar.compact, |s| s.child(label)),
+                );
+            }
         }
         let actions = div()
             .flex()
@@ -515,8 +551,10 @@ impl Overlay {
         };
         let compact = bar.compact;
         let height = if compact { 80. } else { 44. };
+        // Center style options below the annotation controls, excluding crop.
+        let offset = if compact { 0. } else { CROP_WIDTH };
         let width = if mosaic || compact {
-            bar.width
+            bar.width - offset
         } else if editor.tool == Tool::Text {
             438.
         } else {
@@ -529,7 +567,7 @@ impl Overlay {
         };
         panel(p, cx)
             .absolute()
-            .left(px(bar.x + (bar.width - width) / 2.))
+            .left(px(bar.x + (bar.width + offset - width) / 2.))
             .top(px(y))
             .h(px(height))
             .w(px(width))

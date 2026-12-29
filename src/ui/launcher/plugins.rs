@@ -2,6 +2,15 @@
 //! review never start a service. Only an existing grant can start one on load.
 use super::*;
 use anyhow::Result;
+use settings::Page;
+
+mod capture;
+mod clipboard;
+mod notes;
+
+pub(in crate::ui) use capture::CAPTURE;
+pub(super) use clipboard::{CLIPS, HISTORY};
+pub(super) use notes::NOTES;
 
 #[derive(Clone, Copy)]
 pub(super) struct Consent {
@@ -12,20 +21,13 @@ pub(super) struct Consent {
     pub(super) current: fn(&Library) -> bool,
     pub(super) apply: fn(&mut Library, bool, &mut Context<Launcher>) -> Result<()>,
 }
-pub(super) const HISTORY: Consent = Consent {
-    scope: "desktwill.clipboard/read.v1",
-    current: |library| library.recording,
-    apply: Library::set_recording,
-    title: "启用剪贴板历史",
-    detail: "在本机加密保存新复制的文字和图片，可能含密码或验证码。",
-};
-
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Change {
     pub(super) published: &'static str,
-    pub(super) added: bool,
     pub(super) summary: &'static str,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(in crate::ui) struct Plugin {
     pub(super) id: &'static str,
     pub(super) version: &'static str,
@@ -34,6 +36,12 @@ pub(in crate::ui) struct Plugin {
     pub(super) change: Option<Change>,
     pub(super) icon: Icon,
     pub(super) section: Section,
+    enabled_by_default: bool,
+    pub(super) render:
+        fn(&mut Launcher, &'static Plugin, gpui::Size<gpui::Pixels>, &mut Context<Launcher>) -> Div,
+    pub(super) home_label: Option<&'static str>,
+    pub(super) pages: &'static [(Page, &'static str, Icon)],
+    pub(super) keys: std::ops::Range<usize>,
     pub(super) shortcut: Option<(usize, Command)>,
     pub(super) consent: Option<Consent>,
     load: fn(&mut Library, &mut Context<Launcher>) -> Result<()>,
@@ -51,64 +59,26 @@ impl Plugin {
     }
 
     pub(in crate::ui) fn enabled(&self, prefs: &Options) -> bool {
-        prefs.plugins.get(self.id) == Some(&true)
+        prefs.plugins.get(self.id).copied().unwrap_or(false)
     }
 }
 
-pub(in crate::ui) static CAPTURE: Plugin = Plugin {
-    id: "capture",
-    version: "1.0.0",
-    title: "截图",
-    description: "截取窗口或选区，支持滚动长图、录屏和提取文字。",
-    change: None,
-    icon: Icon::Capture,
-    section: Section::Capture,
-    shortcut: None,
-    consent: None,
-    load: |_, _| Ok(()),
-};
-pub(super) static NOTES: Plugin = Plugin {
-    id: "notes",
-    version: "1.0.0",
-    title: "便签",
-    description: "随手记下想法，自动保存到本机，支持搜索和置顶。",
-    change: None,
-    icon: Icon::Note,
-    section: Section::Notes,
-    shortcut: Some((5, Command::New)),
-    consent: None,
-    load: |_, _| Ok(()),
-};
-pub(super) static CLIPS: Plugin = Plugin {
-    id: "clipboard",
-    version: "1.2.0",
-    title: "剪贴板",
-    description: "查找和复用文字、图片。记录内容需单独授权。",
-    change: Some(Change {
-        published: "2026-12-29",
-        added: false,
-        summary: "文字和图片分别设置保留条数，历史记录不再设置空间上限。",
-    }),
-    icon: Icon::History,
-    section: Section::History,
-    shortcut: Some((4, Command::Go(Section::History))),
-    consent: Some(HISTORY),
-    load: |library, cx| {
-        if library.database()?.recording()?.is_some() {
-            library.listen(cx)?;
-        }
-        Ok(())
-    },
-};
-// The catalog order is also the initial home and sidebar order.
-pub(super) const CATALOG: [&Plugin; 3] = [&CAPTURE, &NOTES, &CLIPS];
+// Catalog order drives the local market. Defaults apply only to fresh profiles.
+pub(super) const CATALOG: &[&Plugin] = &[&CAPTURE, &NOTES, &CLIPS];
+
+pub(super) fn for_section(section: Section) -> Option<&'static Plugin> {
+    CATALOG.iter().copied().find(|p| p.section == section)
+}
 
 pub(in crate::ui) fn defaults() -> std::collections::BTreeMap<String, bool> {
-    CATALOG.into_iter().map(|p| (p.id.into(), true)).collect()
+    CATALOG
+        .iter()
+        .map(|p| (p.id.into(), p.enabled_by_default))
+        .collect()
 }
 
 pub(super) fn active(prefs: &Options) -> impl Iterator<Item = &'static Plugin> {
-    CATALOG.into_iter().filter(|p| p.enabled(prefs))
+    CATALOG.iter().copied().filter(|p| p.enabled(prefs))
 }
 
 pub(super) fn load(
@@ -117,14 +87,12 @@ pub(super) fn load(
     cx: &mut Context<Launcher>,
 ) -> Result<()> {
     for plugin in CATALOG {
-        if prefs.plugins.contains_key(plugin.id) {
-            plugin.remember(library.database()?)?;
-        }
+        plugin.remember(library.database()?)?;
         if !plugin.enabled(prefs) {
             continue;
         }
-        // The legacy v1 checkbox was already an explicit grant. Any new
-        // scope needs its own review before its service may be started.
+        // An explicit clipboard recording grant may predate the welcome prompt.
+        // Any broader scope must be reviewed before the service starts.
         if plugin.consent.is_none_or(|c| {
             c.scope == "desktwill.clipboard/read.v1"
                 || prefs.reviewed.iter().any(|scope| scope == c.scope)
@@ -139,9 +107,69 @@ pub(super) fn pending(prefs: &Options) -> Option<Consent> {
         .filter_map(|p| p.consent)
         .find(|p| !prefs.reviewed.iter().any(|old| old == p.scope))
 }
+impl Launcher {
+    pub(super) fn open_entry(
+        &mut self,
+        plugin: &Plugin,
+        origin: Section,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.confirming() || !plugin.enabled(&self.prefs) {
+            return;
+        }
+        self.library_command(Command::Go(plugin.section), w, cx);
+        if self.library.section == plugin.section {
+            self.library.return_to = origin;
+        }
+    }
+
+    pub(super) fn set_plugin_enabled(
+        &mut self,
+        plugin: &Plugin,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if plugin.enabled(&self.prefs) == enabled {
+            return Ok(());
+        }
+        if !enabled && let Some(consent) = plugin.consent {
+            (consent.apply)(&mut self.library, false, cx)?;
+        }
+        let mut prefs = self.prefs.clone();
+        prefs.plugins.insert(plugin.id.into(), enabled);
+        self.apply_options(prefs, cx)?;
+        if !enabled {
+            self.library.unload(plugin.section);
+        } else if plugin.consent.is_none() {
+            // Re-enabling a sensitive plugin never grants access to its service.
+            (plugin.load)(&mut self.library, cx)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_has_unique_id_title_and_destination() {
+        let prefs = Options::default();
+        for (i, plugin) in CATALOG.iter().enumerate() {
+            assert!(!matches!(plugin.section, Section::Home | Section::Market));
+            assert!(CATALOG[..i].iter().all(|p| p.id != plugin.id
+                && p.title != plugin.title
+                && p.section != plugin.section));
+            assert!(semver::Version::parse(plugin.version).is_ok());
+        }
+        assert!(
+            prefs
+                .plugins
+                .keys()
+                .all(|key| CATALOG.iter().any(|p| p.id == key))
+        );
+    }
+
     #[test]
     fn loading_views_never_implies_read_access() {
         let mut p = Options::default();
@@ -153,7 +181,7 @@ mod tests {
         assert_ne!(NOTES.shortcut.unwrap().0, CLIPS.shortcut.unwrap().0);
     }
     #[test]
-    fn migrate_overrides_and_allow_uninstalling_every_plugin() -> Result<()> {
+    fn all_plugins_can_stay_disabled_across_restarts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::store::Store::open(dir.path())?;
         let fresh = Options::load(&db)?;
@@ -161,19 +189,39 @@ mod tests {
             active(&fresh).map(|p| p.id).collect::<Vec<_>>(),
             ["capture", "notes", "clipboard"]
         );
-        db.put("desktop.v1", r#"{"plugins":{"notes":false}}"#)?;
-        let mut p = Options::load(&db)?;
-        assert!(!NOTES.enabled(&p) && CLIPS.enabled(&p) && CAPTURE.enabled(&p));
-        assert!(p.plugins.contains_key(NOTES.id));
+        let mut p = fresh;
         CLIPS.remember(&db)?;
         CLIPS.remember(&db)?;
         assert_eq!(db.plugin_history("clipboard")?.len(), 1);
-        p.plugins.clear();
+        for enabled in p.plugins.values_mut() {
+            *enabled = false;
+        }
         p.save(&db)?;
         let empty = Options::load(&db)?;
-        assert!(empty.plugins.is_empty() && pending(&empty).is_none());
+        assert!(active(&empty).next().is_none() && pending(&empty).is_none());
         Ok(())
     }
+    #[test]
+    fn only_explicitly_enabled_catalog_entries_are_active() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::store::Store::open(dir.path())?;
+        db.put(
+            "desktop.v1",
+            r#"{"installed_plugins":{"notes":true,"capture":false,"absent":true}}"#,
+        )?;
+        let prefs = Options::load(&db)?;
+        prefs.save(&db)?;
+        drop(db);
+        let db = crate::store::Store::open(dir.path())?;
+        let prefs = Options::load(&db)?;
+        assert!(!CAPTURE.enabled(&prefs));
+        assert!(NOTES.enabled(&prefs));
+        assert!(!CLIPS.enabled(&prefs));
+        assert_eq!(active(&prefs).map(|p| p.id).collect::<Vec<_>>(), [NOTES.id]);
+        assert!(pending(&prefs).is_none());
+        Ok(())
+    }
+
     #[test]
     fn plugin_choices_survive_restart_without_granting_access() -> Result<()> {
         let dir = tempfile::tempdir()?;

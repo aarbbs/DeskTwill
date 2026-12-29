@@ -163,6 +163,7 @@ pub(super) struct Field {
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
+    Account,
     Proxy,
     Prefix,
     TextCount,
@@ -170,7 +171,6 @@ pub(super) enum Kind {
     Search,
     ToolSearch,
     Note,
-    Plugin,
     Ocr,
     Preview,
 }
@@ -303,6 +303,7 @@ impl Field {
         let preview = matches!(kind, Kind::Preview);
         let active = active && !preview && self.editing();
         let (id, label, hint) = match kind {
+            Kind::Account => ("account-label", "账号备注", "例如 工作邮箱 · 主账号"),
             Kind::TextCount => ("history-count", "自定义文字条数", "自定义"),
             Kind::ImageCount => ("history-image-count", "自定义图片条数", "自定义"),
             Kind::Prefix => (
@@ -314,7 +315,6 @@ impl Field {
             Kind::ToolSearch => ("tool-search", "搜索插件", "搜索插件名称或功能"),
             Kind::Search => ("search", "搜索", "搜索内容"),
             Kind::Preview => ("clip-text", "剪贴板文字预览", ""),
-            Kind::Plugin => ("plugin-input", "插件输入", "输入或粘贴要处理的文本…"),
             Kind::Note => ("note-body", "便签正文", "写点什么…"),
             Kind::Ocr => ("ocr-body", "识别结果", "输入或粘贴文字…"),
         };
@@ -466,7 +466,7 @@ impl Field {
             .border_color(rgb(p.line))
             .py(px(if matches!(kind, Kind::TextCount | Kind::ImageCount) {
                 6.
-            } else if matches!(kind, Kind::Prefix | Kind::Proxy) {
+            } else if matches!(kind, Kind::Prefix | Kind::Proxy | Kind::Account) {
                 7.
             } else {
                 12.

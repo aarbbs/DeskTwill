@@ -147,7 +147,7 @@ try {
     "Home cards and search, sidebar reorder, hide and restore verified"
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-plugin-news' } | Out-Null
     $news = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($news.'market-auto' -or $news.'最近更新' -or -not $news.'全部'.state.selected -or -not $news.'history-clipboard') { throw 'Unexpected plugin filters or history links' }
+    if ($news.'market-auto' -or $news.'最近更新' -or $news.'全部' -or -not $news.'history-clipboard') { throw 'Unexpected plugin filters or history links' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'history-clipboard' } | Out-Null
     $log = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $log.'history-back' -or $log.'market-update' -or -not $log.'open-clipboard' -or $log.'open-notes') { throw 'Unexpected plugin history' }
@@ -155,13 +155,13 @@ try {
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Read announcement remains visible' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'market-update' } | Out-Null
-    Invoke-DeskTwillTool 'wait_for_element' @{ query = '测试环境已禁用联网'; timeout_ms = 3000 } | Out-Null
-    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'market-update'.label -ne '刷新市场') { throw 'Isolated market refresh did not offer retry' }
-    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
-    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Plugin changes still unread' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    foreach ($obsolete in 'market-update','market-status','可更新','已安装','未安装','已启用','已停用','install-capture','remove-capture') {
+        if ($market.$obsolete) { throw "Unexpected catalog control $obsolete" }
+    }
+    foreach ($id in 'capture','notes','clipboard') {
+        if (-not $market."toggle-$id" -or -not $market."open-$id") { throw "Missing catalog controls for $id" }
+    }
     Test-DeskTwillHover 'detail-capture' $market.'detail-capture'.bounds $false
     if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes') { throw 'Unexpected plugin catalog' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
@@ -169,16 +169,17 @@ try {
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if ($market.'便签' -or $market.'open-notes' -or -not $market.'toggle-notes') { throw 'Disabled notes plugin is still reachable' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = 'remove-capture' } | Out-Null
-    $uninstall = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if (-not $uninstall.'确认操作' -or -not $uninstall.'取消操作' -or -not $uninstall.'取消') {throw 'Uninstall did not present the standard confirmation'}
-    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
-    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'open-capture') {throw 'Cancel removed the plugin'}
-    Invoke-DeskTwillTool 'click_element' @{ id = 'remove-capture' } | Out-Null
-    Invoke-DeskTwillTool 'click_element' @{ id = '确认操作' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-capture' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'f2' } | Out-Null
-    $removed = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if (-not $removed.'install-capture' -or $removed.'open-capture' -or $removed.'截图') { throw 'Capture uninstall did not remove its entry points' }
+    $disabled = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($disabled.'open-capture' -or $disabled.'截图' -or $disabled.'确认操作') { throw 'Capture is still available or requires confirmation' }
+    foreach ($id in 'capture','notes','clipboard') {
+        if (-not $disabled."toggle-$id" -or $disabled."open-$id") { throw "Disabled plugin must keep its switch only: $id" }
+    }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'history-clipboard' } | Out-Null
+    $log = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $log.'history-back' -or $log.'open-clipboard' -or -not $log.'toggle-clipboard') { throw 'History changed plugin state' }
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     $empty = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if ($empty.'home-notes' -or $empty.'home-clipboard' -or -not $empty.'home-enable' -or $empty.'截图' -or $empty.'home-capture') { throw 'No plugins enabled should leave a market action' }
@@ -187,7 +188,9 @@ try {
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-h' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if ($market.'剪贴板' -or $market.'open-clipboard' -or -not $market.'toggle-clipboard') { throw 'Disabled history plugin is still reachable' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'install-capture' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-capture' } | Out-Null
+    $restored = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $restored.'open-capture' -or -not $restored.'open-notes' -or $restored.'open-clipboard') { throw 'Plugin switches are not independent' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'open-clipboard' } | Out-Null
     $clipPage = (Invoke-DeskTwillTool 'get_ui_tree').nodes

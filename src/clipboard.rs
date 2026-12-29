@@ -89,6 +89,16 @@ fn decode_png(data: &[u8], skip: &mut Option<&'static str>) -> Option<Clip> {
 #[cfg(test)]
 pub(crate) static COPIED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+pub fn copy_private(owner: windows_sys::Win32::Foundation::HWND, text: String) -> Result<u32> {
+    #[cfg(test)]
+    {
+        copy(owner, Clip::Text(text))?;
+        Ok(0)
+    }
+    #[cfg(not(test))]
+    crate::output::copy_private(owner, &text)
+}
+
 pub fn replay(owner: windows_sys::Win32::Foundation::HWND, clip: Clip) -> Result<()> {
     #[cfg(test)]
     return copy(owner, clip);
@@ -161,15 +171,17 @@ mod listener {
     impl Listener {
         pub fn start(
             dir: PathBuf,
+            session: crate::store::Session,
             changes: async_channel::Sender<std::sync::Arc<std::sync::Mutex<Changes>>>,
         ) -> Result<Self> {
             let (ready, wait) = mpsc::sync_channel(1);
             thread::Builder::new()
                 .name("clipboard".into())
                 .spawn(move || {
-                    let Ok(mut db) = Store::open(&dir) else {
+                    let Ok(db) = Store::open(&dir) else {
                         return;
                     };
+                    let mut db = db.with_session(session);
                     unsafe {
                         let window = CreateWindowExW(
                             0,
@@ -210,10 +222,10 @@ mod listener {
                                     let Some(generation) = db.recording()? else {
                                         return Ok(false);
                                     };
-                                    let Some(clip) = read(current, &mut skip) else {
+                                    let Some((clip, source)) = read(current, &mut skip) else {
                                         return Ok(false);
                                     };
-                                    db.record(generation, clip)
+                                    db.record_source(generation, clip, source)
                                 })();
                                 if skip.is_some() || !matches!(result, Ok(false)) {
                                     let mut batch = pending.lock().unwrap();
@@ -281,7 +293,7 @@ mod listener {
         }
     }
 
-    fn read(sequence: u32, skip: &mut Option<&'static str>) -> Option<Clip> {
+    fn read(sequence: u32, skip: &mut Option<&'static str>) -> Option<(Clip, &'static str)> {
         let mut retries = 5;
         unsafe {
             while OpenClipboard(null_mut()) == 0 {
@@ -315,15 +327,23 @@ mod listener {
             if png != 0 && available(png) {
                 let bytes = open.data(png, limit, skip)?;
                 drop(open);
-                decode_png(&bytes, skip)
+                Some((decode_png(&bytes, skip)?, "PNG"))
             } else if available(CF_DIB as u32) {
                 let bytes = open.data(CF_DIB as u32, limit, skip)?;
                 drop(open);
-                decode_dib(&bytes, skip)
+                let clip = decode_dib(&bytes, skip)?;
+                Some((
+                    clip,
+                    if bytes[14] == 24 {
+                        "DIB 24 位"
+                    } else {
+                        "DIB 32 位"
+                    },
+                ))
             } else if available(CF_UNICODETEXT as u32) {
                 let bytes = open.data(CF_UNICODETEXT as u32, MAX_TEXT * 4 + 16, skip)?;
                 drop(open);
-                decode_text(&bytes, skip)
+                Some((decode_text(&bytes, skip)?, ""))
             } else {
                 None
             }

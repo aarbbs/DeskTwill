@@ -1,11 +1,7 @@
 use super::*;
 use std::time::Instant;
 
-pub(crate) fn measure(
-    label: &str,
-    runs: usize,
-    mut task: impl FnMut(usize) -> Result<()>,
-) -> Result<()> {
+fn measure(label: &str, runs: usize, mut task: impl FnMut(usize) -> Result<()>) -> Result<()> {
     let mut times = Vec::new();
     for i in 0..runs {
         let now = Instant::now();
@@ -39,7 +35,7 @@ fn fill(db: &mut Store, n: usize) -> Result<()> {
     for (i, tag) in tags.iter().enumerate() {
         let text = line(i);
         tx.execute(
-            "INSERT INTO clips(payload,preview,width,height,recency,tag) VALUES(?1,?2,0,0,?3,?4)",
+            "INSERT INTO clips(payload,preview,width,height,recency,tag,kind) VALUES(?1,?2,0,0,?3,?4,'text')",
             params![
                 protect(text.as_bytes(), true)?,
                 protect(text.as_bytes(), true)?,
@@ -51,7 +47,19 @@ fn fill(db: &mut Store, n: usize) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-pub(crate) fn benchmark() -> Result<()> {
+#[test]
+#[ignore = "explicit build.ps1 -Benchmark"]
+fn performance_baseline() -> Result<()> {
+    let classify = |value: &str| {
+        std::hint::black_box(classify::classify(std::hint::black_box(value)));
+        Ok(())
+    };
+    let ordinary = line(1);
+    measure("classify-first", 1, |_| classify(&ordinary))?;
+    measure("classify-warm", 500, |_| classify(&ordinary))?;
+    let suffix = " password=synthetic";
+    let worst = "a".repeat(MAX_TEXT - suffix.len()) + suffix;
+    measure("classify-1MiB-tail", 30, |_| classify(&worst))?;
     for n in [100, 5000, 10000] {
         let dir = tempfile::tempdir()?;
         let mut db = Store::open(dir.path())?;
@@ -133,7 +141,7 @@ pub(crate) fn benchmark() -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn preview(dir: &Path, n: usize) -> Result<Store> {
+fn preview(dir: &Path, n: usize) -> Result<Store> {
     ensure!(
         !database_path(dir).exists(),
         "Preview profile already exists"
@@ -199,4 +207,39 @@ pub(crate) fn preview(dir: &Path, n: usize) -> Result<Store> {
         n / 20
     );
     Ok(db)
+}
+
+#[test]
+#[ignore = "explicit build.ps1 -SeedPreview"]
+fn seed_preview() -> Result<()> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/inspect-10000/DeskTwill");
+    seed(&dir, MAX_HISTORY as usize)?;
+    println!("Run dist/DeskTwill.exe --preview to inspect this profile");
+    Ok(())
+}
+
+#[test]
+fn preview_is_isolated_and_never_overwrites_a_profile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    seed(root.path(), 40)?;
+    ensure!(seed(root.path(), 40).is_err());
+    Ok(())
+}
+
+fn seed(dir: &std::path::Path, n: usize) -> Result<()> {
+    let db = preview(dir, n)?;
+    drop(db);
+    let verify = Store::open(dir)?;
+    let text = verify.usage()?;
+    let images = verify.category_usage(true)?;
+    ensure!(
+        text.stored.count + images.stored.count == n as i64
+            && images.stored.count == (n / 20) as i64
+            && text.limit == n as i64
+            && verify.recording()?.is_none()
+    );
+    ensure!(verify.index(Filter::Notes, "")?.len() == 30);
+    println!("Seeded {} bytes", text.stored.bytes + images.stored.bytes);
+    Ok(())
 }

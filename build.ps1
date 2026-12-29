@@ -1,14 +1,13 @@
 [CmdletBinding()]
-param([switch]$Benchmark, [switch]$SeedPreview, [switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [switch]$VideoPreview, [string]$TestDesktop, [switch]$Foreground)
+param([switch]$Benchmark, [switch]$SeedPreview, [switch]$Check, [switch]$Smoke, [switch]$Previews, [switch]$VideoPreview, [string]$TestDesktop, [switch]$Foreground)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
 $surfaceTest = 'capture::content::allowed_window_surface'
-$marketTest = 'ui::launcher::packages::tests::published_market_installs_and_reopens'
 $suite = $Check -or $Smoke -or $Previews
 $extended = $Smoke -or $Previews -or $VideoPreview
 $videoTest = 'ui::smoke::recording_preview'
-if ($VideoPreview -and ($suite -or $Foreground -or $CheckMarket -or $Benchmark -or $SeedPreview)) { throw 'Run -VideoPreview separately' }
+if ($VideoPreview -and ($suite -or $Foreground -or $Benchmark -or $SeedPreview)) { throw 'Run -VideoPreview separately' }
 if ($extended -or $Foreground -or $TestDesktop) {
     if (-not ('DeskTwillTestDesktop' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'scripts\TestDesktop.cs')
@@ -60,17 +59,17 @@ try {
     $previous['PATH'] = $env:PATH
     & "$PSScriptRoot\scripts\toolchain.ps1"
     if ($Benchmark -or $SeedPreview) {
-        if ($suite -or $Foreground -or $TestDesktop -or $CheckMarket -or ($Benchmark -and $SeedPreview)) { throw 'Run the performance and preview jobs separately' }
+        if ($suite -or $Foreground -or $TestDesktop -or ($Benchmark -and $SeedPreview)) { throw 'Run the performance and preview jobs separately' }
         $case = if ($Benchmark) { 'performance_baseline' } else { 'seed_preview' }
-        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"ui::launcher::packages::lab::$case",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
+        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"store::lab::$case",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
         if (-not ($result -match '^test result: ok\. 1 passed;')) { throw "Expected one completed $case" }
-        return
-    }
-    # Explicit live check. No desktop, fixture, release API or user profile.
-    if ($CheckMarket) {
-        if ($suite -or $Foreground -or $TestDesktop) { throw 'Run -CheckMarket separately after publishing' }
-        Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',$marketTest,'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
-        if (-not ($result -match '^test result: ok\. 1 passed;')) { throw 'Expected one successful live market test' }
+        if ($Benchmark) {
+            # Give each resolution a process-cold first call.
+            foreach ($size in '1080p','4k') {
+                Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"capture::detect::samples::benchmark_$size",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable cropResult
+                if (-not ($cropResult -match '^test result: ok\. 1 passed;')) { throw "Expected one $size smart crop benchmark" }
+            }
+        }
         return
     }
     if ($VideoPreview) {
@@ -89,7 +88,7 @@ try {
         if ($Previews) { $features = @('--features','visual-tests') }
         Write-Output "Running extended tests on $TestDesktop (non-input desktop)"
         Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features +
-            @('--','--ignored','--nocapture','--test-threads=1','--skip',$videoTest,'--skip',$surfaceTest,'--skip',$marketTest,'--skip','ui::launcher::packages::lab::')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
+            @('--','--ignored','--nocapture','--test-threads=1','--skip',$videoTest,'--skip',$surfaceTest,'--skip','store::lab::','--skip','capture::detect::samples::benchmark')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
         return
     }
     Invoke-DeskTwillBuildTool rustc @('-Vv')

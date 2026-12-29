@@ -198,7 +198,7 @@ pub(in crate::ui) fn download(
             &endpoint.url,
             release.size,
             "Accept: application/octet-stream",
-            Some(&endpoint.host),
+            &endpoint.host,
             budget,
         )
     })?;

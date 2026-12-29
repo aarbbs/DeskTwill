@@ -13,7 +13,7 @@ const RELEASE_NOTES: [(Icon, &str, &str); 4] = [
     (
         Icon::Note,
         "便签",
-        "支持自动保存、搜索和置顶，停用或卸载后保留本机内容。",
+        "支持自动保存、搜索和置顶，停用后保留本机内容。",
     ),
     (
         Icon::History,
@@ -345,8 +345,6 @@ impl Launcher {
                     w,
                     cx,
                 );
-            } else {
-                self.resolve_removal(accept, w, cx);
             }
             cx.notify();
             return;
@@ -550,10 +548,8 @@ impl Launcher {
             Prompt::Confirm => {
                 let (title, detail, ok, danger) = if self.settings.visible {
                     self.settings.confirmation(&self.update)
-                } else if self.library.confirming() {
-                    self.library.confirmation()
                 } else {
-                    self.removal_confirmation()
+                    self.library.confirmation()
                 };
                 dialog(title, 408.)
                     .child(

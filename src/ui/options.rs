@@ -18,6 +18,7 @@ pub(super) enum Closing {
 pub(super) struct Options {
     pub onboarded: bool,
     pub reviewed: Vec<String>,
+    // The stored map contains switches. Missing IDs stay off on upgrade.
     #[serde(rename = "installed_plugins")]
     pub plugins: std::collections::BTreeMap<String, bool>,
     pub plugin_seen: std::collections::BTreeMap<String, String>,
@@ -39,6 +40,7 @@ pub(super) struct Options {
 #[serde(default)]
 pub(super) struct CaptureOptions {
     pub double: bool,
+    pub auto_crop: bool,
     pub pointer: bool,
     pub language: u8,
 }
@@ -46,6 +48,7 @@ impl Default for CaptureOptions {
     fn default() -> Self {
         Self {
             double: true,
+            auto_crop: false,
             pointer: false,
             language: 0,
         }
@@ -80,15 +83,6 @@ impl Options {
             return Ok(Self::default());
         };
         let mut prefs: Self = serde_json::from_str(&raw)?;
-        // The original map held overrides only. The new one is the complete
-        // installation list, so an explicitly empty list must stay empty.
-        #[derive(Deserialize)]
-        struct Legacy {
-            plugins: Option<std::collections::BTreeMap<String, bool>>,
-        }
-        if let Some(overrides) = serde_json::from_str::<Legacy>(&raw)?.plugins {
-            prefs.plugins.extend(overrides);
-        }
         // Older builds allowed editor shortcuts such as Ctrl+Shift+Z. Repair
         // only the affected slots and never displace another valid binding.
         for i in 0..prefs.keys.len() {
@@ -138,9 +132,12 @@ mod tests {
             "desktop.v1",
             r#"{"onboarded":true,"capture":{"retry":true,"double":false,"pointer":true}}"#,
         )?;
-        let p = Options::load(&db)?;
+        let mut p = Options::load(&db)?;
         assert!(p.onboarded && !p.capture.double && p.capture.pointer);
+        assert!(!p.capture.auto_crop);
+        p.capture.auto_crop = true;
         p.save(&db)?;
+        assert!(Options::load(&db)?.capture.auto_crop);
         assert!(!db.option("desktop.v1")?.unwrap().contains("retry"));
         Ok(())
     }
