@@ -80,6 +80,7 @@ pub(super) struct Library {
     pub(super) home_scroll: gpui::ScrollHandle,
     pub(super) workspace_scroll: gpui::ScrollHandle,
     pub(super) workspace_bar: Scrollbar,
+    pub(super) workspace_horizontal_bar: Scrollbar,
     pub(super) filter: Filter,
     keys: Vec<EntryKey>,
     rows: HashMap<usize, Row>,
@@ -1104,7 +1105,7 @@ fn button(
         )
         .when_some(glyph, |s, g| {
             s.child(icon(g, 18., style.fg))
-                .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
+                .when(style.enabled(), |s| s.help_tip(label))
         })
         .when(glyph.is_none(), |s| s.child(label))
 }
@@ -1525,8 +1526,8 @@ impl Launcher {
                 PreviewContent::Image(im) => {
                     let size = im.size(0);
                     let (x, y) = (size.width.0 as f32, size.height.0 as f32);
-                    let available_width = (f32::from(viewport.width) - 438.).max(1.);
-                    let available_height = (f32::from(viewport.height) - 276.).max(1.);
+                    let available_width = (f32::from(viewport.width) - 358.).max(1.);
+                    let available_height = (f32::from(viewport.height) - 216.).max(1.);
                     let scale = (available_width / x).min(available_height / y);
                     frame.flex().items_center().justify_center().child(
                         img(im.clone())

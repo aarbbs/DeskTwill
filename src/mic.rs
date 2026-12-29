@@ -243,7 +243,11 @@ impl Track {
             worker: Some(worker),
         })
     }
-    pub fn finish(mut self, frames: u32) -> Result<Option<NamedTempFile>> {
+    pub fn finish(
+        mut self,
+        frames: u32,
+        rate: crate::video::Rate,
+    ) -> Result<Option<NamedTempFile>> {
         self.halt.store(true, SeqCst);
         let data = self
             .worker
@@ -253,8 +257,7 @@ impl Track {
             .map_err(|_| anyhow::anyhow!("麦克风线程异常"))??;
         if let Some(pcm) = &data {
             ensure!(frames > 0, "没有录制画面");
-            pcm.as_file()
-                .set_len(frames as u64 * RATE as u64 * 2 / crate::video::FPS as u64)?;
+            pcm.as_file().set_len(rate.audio_offset(frames))?;
         }
         Ok(data)
     }
@@ -364,12 +367,9 @@ mod tests {
         c.disabled.store(true, SeqCst);
         c.unmuted.store(true, SeqCst);
         assert!(!c.active());
-        let pcm = t.finish(6).unwrap().unwrap();
+        let pcm = t.finish(6, crate::video::Rate::Smooth).unwrap().unwrap();
         let data = std::fs::read(pcm.path()).unwrap();
-        assert_eq!(
-            data.len(),
-            6 * RATE as usize * 2 / crate::video::FPS as usize
-        );
+        assert_eq!(data.len(), 6 * RATE as usize * 2 / 60);
         assert!(data.iter().all(|&b| b == 0));
     }
 }

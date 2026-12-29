@@ -8,7 +8,7 @@ use crate::{
     frame::Bitmap,
     mic::{CANCEL, Controls, PAUSE, RUN, STOP, Track},
     scroll::{Step, Stitch},
-    video::{Encoder, FPS, Recording},
+    video::{Encoder, Recording},
 };
 use anyhow::Result;
 use gpui::{WindowControlArea, WindowKind, WindowOptions};
@@ -57,6 +57,7 @@ struct Panel {
     signal: Arc<Controls>,
     progress: String,
     mic: bool,
+    fps: u32,
     preview: Option<Arc<RenderImage>>,
     focus: FocusHandle,
 }
@@ -163,13 +164,11 @@ impl Render for Panel {
                 .text_size(px(14.))
                 .keyboard_button(style, 1)
                 .when(finish, |s| {
-                    s.gap(px(5.))
-                        .child(icon(Icon::Copy, 16., style.fg))
-                        .tooltip(|_, cx| cx.new(|_| Tip("复制整张长图到剪贴板")).into())
+                    s.gap(px(5.)).child(icon(Icon::Copy, 16., style.fg))
                 })
                 .when(action == Some(Action::Save), |s| {
                     s.child(icon(Icon::Save, 17., style.fg))
-                        .tooltip(|_, cx| cx.new(|_| Tip("另存为 PNG")).into())
+                        .when(enabled, |s| s.help_tip("另存为 PNG"))
                 })
                 .when(action != Some(Action::Save), |s| s.child(label))
                 .on_click(cx.listener(move |this, _, _w, cx| {
@@ -220,7 +219,7 @@ impl Render for Panel {
         let (progress, audio) = status_lines(&self.progress, self.health, label);
         let pad_error = self.focus_denied && !self.signal.key_off.load(Ordering::SeqCst);
         let fault = if pad_error {
-            "请点按键台"
+            "请点单键演示"
         } else {
             "浮层不可用"
         };
@@ -295,9 +294,15 @@ impl Render for Panel {
                                 .text_size(px(14.))
                                 .keyboard_button(if running { p.secondary } else { p.disabled }, 1)
                                 .rounded(px(8.))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .child(if paused { "继续" } else { "暂停" })
+                                .size(px(34.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    if paused { Icon::Play } else { Icon::Pause },
+                                    18.,
+                                    p.text,
+                                ))
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     let v = this.signal.state();
                                     #[cfg(test)]
@@ -336,8 +341,10 @@ impl Render for Panel {
                             s.child(
                                 div()
                                     .id("demo")
-                                    .aria_label("按键台")
-                                    .px(px(10.))
+                                    .aria_label("单键演示")
+                                    .help_tip("演示单独的字母或数字。应用快捷键已自动显示")
+                                    .w(px(92.))
+                                    .justify_center()
                                     .h(px(32.))
                                     .flex()
                                     .items_center()
@@ -345,7 +352,7 @@ impl Render for Panel {
                                     .rounded(px(9.))
                                     .keyboard_button(style, 1)
                                     .child(icon(Icon::Keys, 17., style.fg))
-                                    .child(if active { "示键中" } else { "按键台" })
+                                    .child(if active { "试键中" } else { "单键演示" })
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         if this.signal.state() == RUN
                                             && this.health == capture::Status::Clear
@@ -382,120 +389,133 @@ impl Render for Panel {
                                 .items_center()
                                 .justify_center()
                                 .keyboard_button(if running { p.dismiss } else { p.disabled }, 1)
-                                .tooltip(|_, cx| cx.new(|_| Tip("停止录制并预览")).into())
+                                .when(running, |s| s.help_tip("停止录制并预览"))
                                 .child(icon(Icon::Close, 17., p.dismiss.fg))
                                 .on_click(cx.listener(|this, _, _, cx| this.stop_video(cx))),
                         )
                     }),
             );
         if self.video {
-            let button = |label: &'static str, style| {
+            let live_mic = enabled && !off && !paused;
+            let can_mute = running && self.mic && !paused && !off;
+            let key_on = self.keys && !self.signal.key_off.load(Ordering::SeqCst);
+            let mic_tip = if !can_mute {
+                audio
+            } else if enabled {
+                "静音"
+            } else {
+                "恢复麦克风"
+            };
+            let toggle = |id: &'static str, glyph, active: bool, can_toggle, tip: &'static str| {
                 div()
-                    .id(label)
-                    .aria_label(label)
-                    .keyboard_button(style, 1)
-                    .rounded(px(6.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .child(label)
+                    .id(id)
+                    .aria_label(tip)
+                    .aria_toggled(active.into())
+                    .keyboard_button(
+                        p.available(if active { p.selected } else { p.quiet }, can_toggle),
+                        1,
+                    )
+                    .w(px(36.))
+                    .h(px(31.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(can_toggle, |s| s.help_tip(tip))
+                    .child(studio::toggle_icon(glyph, active, p))
             };
             view = view.child(
                 div()
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .h(px(39.))
+                    .gap(px(8.))
                     .flex()
                     .items_center()
                     .child(
+                        toggle("mic-toggle", Icon::Mic, live_mic, can_mute, mic_tip).when(
+                            can_mute,
+                            |s| {
+                                s.on_click(cx.listener(|this, _, _w, cx| {
+                                    if this.signal.state() != RUN
+                                        || this.signal.disabled.load(Ordering::SeqCst)
+                                    {
+                                        return;
+                                    }
+                                    let _was_live =
+                                        this.signal.unmuted.fetch_xor(true, Ordering::SeqCst);
+                                    #[cfg(test)]
+                                    super::super::smoke::observed(if _was_live { 4 } else { 8 });
+                                    #[cfg(all(test, feature = "visual-tests"))]
+                                    if _was_live {
+                                        _w.render_to_image()
+                                            .unwrap()
+                                            .save(".local/previews/recording-panel.png")
+                                            .unwrap();
+                                    }
+                                    *this.signal.message.lock().unwrap() = "";
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
                         div()
+                            .id("mic-state")
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .gap(px(5.))
-                            .items_center()
-                            .child(icon(
-                                Icon::Mic,
-                                16.,
-                                if enabled && !off && !paused {
-                                    p.success
-                                } else {
-                                    p.muted
-                                },
-                            ))
+                            .truncate()
+                            .aria_label(audio)
                             .text_size(px(13.))
-                            .text_color(rgb(if enabled && !paused && !off {
-                                p.success
-                            } else {
-                                p.muted
-                            }))
-                            .child(
-                                div()
-                                    .id("mic-state")
-                                    .min_w_0()
-                                    .truncate()
-                                    .aria_label(audio)
-                                    .tooltip(move |_, cx| cx.new(|_| Tip(audio)).into())
-                                    .child(audio),
-                            ),
+                            .text_color(rgb(if live_mic { p.success } else { p.muted }))
+                            .child(clipped_text(
+                                "mic-label",
+                                format!("{} fps  ·  {audio}", self.fps),
+                            )),
                     )
-                    .when(
-                        running && self.keys && !self.signal.key_off.load(Ordering::SeqCst),
-                        |s| {
-                            s.child(
-                                button("停止示键", p.quiet)
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| Tip("停止本段按键演示，录制中不能重新开启"))
-                                            .into()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.signal.key_off.store(true, Ordering::SeqCst);
-                                        #[cfg(test)]
-                                        super::super::smoke::observed(32);
-                                        this.signal.pad.clear();
-                                        this.hud.clear();
-                                        cx.notify();
-                                    })),
-                            )
-                        },
-                    )
-                    .when(running && self.mic && !off, |s| {
-                        s.when(!paused, |s| {
-                            s.child(
-                                button(if enabled { "静音" } else { "恢复" }, p.quiet).on_click(
-                                    cx.listener(|this, _, _w, cx| {
-                                        let _was_live =
-                                            this.signal.unmuted.fetch_xor(true, Ordering::SeqCst);
-                                        #[cfg(test)]
-                                        super::super::smoke::observed(if _was_live {
-                                            4
-                                        } else {
-                                            8
-                                        });
-                                        #[cfg(all(test, feature = "visual-tests"))]
-                                        if _was_live {
-                                            _w.render_to_image()
-                                                .unwrap()
-                                                .save(".local/previews/recording-panel.png")
-                                                .unwrap();
-                                        }
-                                        *this.signal.message.lock().unwrap() = "";
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                        })
-                        .child(
-                            button("本段停麦", p.dismiss)
-                                .aria_description("本段不能重新开启，之前的声音会保留")
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| Tip("本段不能重新开启，之前的声音会保留")).into()
-                                })
+                    .when(running && self.mic && !off, |v| {
+                        v.child(
+                            div()
+                                .id("disable-mic")
+                                .aria_label("本段停麦")
+                                .keyboard_button(p.dismiss, 1)
+                                .rounded(px(6.))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .text_size(px(13.))
+                                .child("本段停麦")
+                                .help_tip("本段不能重新开启，之前的声音会保留")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.signal.disabled.store(true, Ordering::SeqCst);
                                     #[cfg(test)]
                                     super::super::smoke::observed(16);
                                     cx.notify();
                                 })),
+                        )
+                    })
+                    .when(self.keys, |v| {
+                        v.child(
+                            toggle(
+                                "keys-toggle",
+                                Icon::Keys,
+                                key_on,
+                                running && key_on,
+                                if key_on {
+                                    "停止显示按键，本段不能重新开启"
+                                } else {
+                                    "本段已停止显示按键"
+                                },
+                            )
+                            .when(running && key_on, |v| {
+                                v.on_click(cx.listener(|this, _, _, cx| {
+                                    this.signal.key_off.store(true, Ordering::SeqCst);
+                                    #[cfg(test)]
+                                    super::super::smoke::observed(32);
+                                    this.signal.pad.clear();
+                                    this.hud.clear();
+                                    cx.notify();
+                                }))
+                            }),
                         )
                     }),
             );
@@ -672,10 +692,12 @@ fn record(
     options: Options,
     known: Vec<usize>,
 ) -> Result<Option<Captured>> {
-    let mut enc = Encoder::start(area.width() as u32, area.height() as u32)?;
+    let fps = options.rate.fps();
+    let mut enc = Encoder::start(area.width() as u32, area.height() as u32, options.rate)?;
     let start = Instant::now();
     signal.start_clock();
     let mut effects = Effects::default();
+    let mut shortcuts = demo::pad::Shortcuts::default();
     let track = if options.microphone {
         Some(Track::start(signal.clone(), start)?)
     } else {
@@ -687,21 +709,22 @@ fn record(
     let mut still = None;
     let mut n = 0;
     let mut encoded = 0;
-    let period = Duration::from_secs_f64(1. / FPS as f64);
+    let mut repeats = 0;
     while matches!(signal.state(), RUN | PAUSE) && !events.is_closed() {
-        let tick = Instant::now();
         let generation = signal.generation.load(Ordering::SeqCst);
         if generation != last_generation {
+            shortcuts.clear();
             effects.reset_after_gap();
             last_generation = generation;
         }
         if signal.state() == PAUSE {
+            shortcuts.clear();
             effects.reset_after_gap();
             let _ = events.force_send(Progress {
                 status: format!(
                     "已暂停  {:02}:{:02}",
-                    encoded / FPS / 60,
-                    encoded / FPS % 60
+                    encoded / fps / 60,
+                    encoded / fps % 60
                 ),
                 ..Default::default()
             });
@@ -715,13 +738,14 @@ fn record(
         } = capture_frame(&mut guard, area, true, n);
         if health != capture::Status::Clear {
             signal.pad.clear();
+            shortcuts.clear();
             effects.reset_after_gap();
         }
         if signal.state() != RUN {
             continue;
         }
         let mut layers = Vec::new();
-        let mut epoch = signal.pad.epoch();
+        let epoch = signal.pad.epoch();
         if health == capture::Status::Clear && (options.pointer || options.clicks || options.keys) {
             let ms = signal.elapsed().as_millis() as u64;
             let mouse = demo::sample(area, options);
@@ -735,22 +759,19 @@ fn record(
                 mouse
             };
             effects.mouse(mouse, ms);
-            let keys = signal.pad.snapshot();
-            #[cfg(test)]
-            let keys = if options.keys && !signal.key_off.load(Ordering::SeqCst) && n < 6 {
-                demo::pad::Keys {
-                    epoch: signal.pad.epoch(),
-                    ..demo::pad::synthetic_chord()
-                }
+            let keys = if !options.keys || signal.key_off.load(Ordering::SeqCst) {
+                shortcuts.clear();
+                Default::default()
+            } else if signal.pad.active() {
+                shortcuts.clear();
+                signal.pad.snapshot()
             } else {
-                keys
+                shortcuts.sample(area, n);
+                shortcuts.snapshot()
             };
-            if !keys.caps.is_empty() {
-                epoch = keys.epoch
-            }
             layers = effects.layers(frame.width, frame.height, options, &keys, ms);
-            if epoch != signal.pad.epoch() {
-                layers.clear()
+            if epoch != signal.pad.epoch() || signal.key_off.load(Ordering::SeqCst) {
+                layers.retain(|l| !l.badge)
             }
             for layer in &layers {
                 layer.blend(&mut frame);
@@ -760,21 +781,28 @@ fn record(
             }
         }
         if signal.generation.load(Ordering::SeqCst) != generation {
+            shortcuts.clear();
             effects.reset_after_gap();
             continue;
         }
         n += 1;
         let elapsed = signal.elapsed();
         let status = {
-            let target = (elapsed.as_secs_f64() * FPS as f64) as u32 + 1;
+            let target = ((elapsed.as_secs_f64() * fps as f64) as u32 + 1).min(1800 * fps);
+            let first = encoded;
             if still.is_none() {
                 still = Some(frame.clone())
             }
-            while encoded < target && signal.state() == RUN {
+            while encoded < target
+                && signal.state() == RUN
+                && signal.generation.load(Ordering::SeqCst) == generation
+                && !(signal.key_off.load(Ordering::SeqCst) && layers.iter().any(|l| l.badge))
+            {
                 enc.push(&frame)?;
                 summary[health as usize] += 1;
                 encoded += 1;
             }
+            repeats += (encoded - first).saturating_sub(1);
             let secs = elapsed.as_secs();
             format!("录制中   {:02}:{:02}", secs / 60, secs % 60)
         };
@@ -789,15 +817,26 @@ fn record(
         if elapsed.as_secs() >= 1800 {
             break;
         }
-        while tick.elapsed() < period {
-            let watch = options.clicks && health == capture::Status::Clear && signal.state() == RUN;
-            let wait = period.saturating_sub(tick.elapsed());
+        // Pace to absolute media time. Rounding one sleep per frame would
+        // accumulate drift at 24/60 fps and force unnecessary duplicate frames.
+        let deadline = Duration::from_secs_f64(encoded as f64 / fps as f64);
+        while signal.state() == RUN && signal.elapsed() < deadline {
+            let watch = (options.clicks || options.keys) && health == capture::Status::Clear;
+            let wait = deadline.saturating_sub(signal.elapsed());
             std::thread::sleep(if watch {
                 wait.min(Duration::from_millis(6))
             } else {
                 wait
             });
-            if watch && signal.state() == RUN {
+            if watch
+                && signal.state() == RUN
+                && options.keys
+                && !signal.key_off.load(Ordering::SeqCst)
+                && !signal.pad.active()
+            {
+                shortcuts.sample(area, n);
+            }
+            if watch && options.clicks && signal.state() == RUN {
                 effects.mouse(
                     demo::sample(area, options),
                     signal.elapsed().as_millis() as u64,
@@ -808,11 +847,8 @@ fn record(
     if signal.state() == CANCEL || events.is_closed() {
         return Ok(None);
     }
-    let audio = track.map(|t| t.finish(encoded)).transpose();
-    if encoded == 0 {
-        summary[capture::Status::Transfer as usize] = 1;
-        enc.push(&capture::Frame::hold(area, capture::Status::Transfer).image)?;
-    }
+    anyhow::ensure!(encoded > 0, "首帧尚未录入，请在计时开始后停止录制");
+    let audio = track.map(|t| t.finish(encoded, options.rate)).transpose();
     let mut rec = enc.finish()?;
     rec.poster = still;
     rec.report = ["传输", "局部未录", "受限", "移动", "范围异常", "抓帧失败"]
@@ -824,6 +860,9 @@ fn record(
         .join("  ·  ");
     if summary[0] == 0 && summary[1] == 0 {
         rec.report = format!("无可用画面  ·  {}", rec.report);
+    }
+    if repeats > 0 {
+        rec.report.push_str(&format!("  ·  重复帧 {repeats}"));
     }
     if options.microphone {
         match audio {
@@ -838,6 +877,10 @@ fn record(
     rec.review();
     #[cfg(test)]
     if rec.frames > 20 {
+        if options.microphone {
+            assert_eq!(rec.rate, crate::video::Rate::Smooth);
+            assert!(options.keys && options.pointer && options.clicks);
+        }
         assert!(rec.poster.is_some());
     }
     #[cfg(test)]
@@ -895,6 +938,7 @@ impl Overlay {
         // Consent applies to one recording, including when returning from review.
         if video {
             self.recording = crate::demo::Options {
+                rate: options.rate,
                 pointer: self.prefs.pointer,
                 ..Default::default()
             };
@@ -964,6 +1008,7 @@ impl Overlay {
                                         focus,
                                         signal: button,
                                         mic: options.microphone,
+                                        fps: options.rate.fps(),
                                         progress: "准备中…".into(),
                                         preview: None,
                                     }
@@ -1005,6 +1050,8 @@ impl Overlay {
                                 if control.state() == RUN
                                     && event.generation == control.generation.load(Ordering::SeqCst)
                                     && event.epoch == control.pad.epoch()
+                                    && !(control.key_off.load(Ordering::SeqCst)
+                                        && event.layers.iter().any(|l| l.badge))
                                     && !p.fault
                                 {
                                     if p.hud.show(area, &event.layers).is_err() {
@@ -1029,7 +1076,7 @@ impl Overlay {
                         }
                     }
                     match worker.await {
-                        Ok(Some(Captured::Video(rec))) => Ok(Some(Product::Video(rec))),
+                        Ok(Some(Captured::Video(rec))) => Ok(Some(Product::Video(Arc::new(rec)))),
                         Ok(Some(Captured::Long(image, limit))) => {
                             published =
                                 long::publish(panel, requests, services, image, limit, cx).await;

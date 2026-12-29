@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use super::super::text_field::{Field, Kind};
 
 pub(super) enum Product {
-    Video(Recording),
+    Video(Arc<Recording>),
     Text(Box<Field>),
 }
 
@@ -58,7 +58,6 @@ impl Overlay {
             .justify_center()
             .rounded(px(8.))
             .keyboard_button(p.dismiss, 1)
-            .tooltip(|_, cx| cx.new(|_| Tip("关闭")).into())
             .child(icon(Icon::Close, 18., p.dismiss.fg))
             .on_click(cx.listener(|this, _, w, cx| this.leave(Exit::Close, w, cx)))
     }
@@ -140,7 +139,7 @@ impl Overlay {
         .detach();
     }
     pub(super) fn leave(&mut self, exit: Exit, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing || self.live_session.is_some() {
+        if self.closing || self.live_session.is_some() || (self.busy && self.mode == Mode::Video) {
             return;
         }
         self.review.stop();
@@ -167,7 +166,7 @@ impl Overlay {
             self.discard = Some(exit);
             self.error = Some(
                 match exit {
-                    Exit::Close => "录屏尚未保存。再次关闭会丢弃视频，也可先保存 MP4。",
+                    Exit::Close => "录屏尚未保存。再次关闭会丢弃视频，也可先保存视频。",
                     _ => "再次确认将删除这段未保存的视频，也可直接保存",
                 }
                 .into(),
@@ -216,14 +215,14 @@ impl Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.closing || self.busy || self.composing() {
+            return;
+        }
         self.discard = None;
         self.error = None;
         self.review.stop();
         let h = native::hwnd(w);
         let Some(p) = &self.product else { return };
-        if self.closing || self.busy || self.composing() {
-            return;
-        }
         #[cfg(all(test, feature = "visual-tests"))]
         w.render_to_image()
             .unwrap()
@@ -237,7 +236,9 @@ impl Overlay {
                 Product::Video(rec) => {
                     #[cfg(all(test, feature = "visual-tests"))]
                     {
+                        assert_eq!(self.review.format, crate::video::Format::Mkv);
                         rec.save(".local/previews/demo-mic.mp4".as_ref())?;
+                        rec.save(".local/previews/demo-mic.mkv".as_ref())?;
                         println!(
                             "Video with test silence: {} frames, audio={}",
                             rec.frames, rec.audio
@@ -246,11 +247,34 @@ impl Overlay {
                     if action != Action::Save {
                         return Ok(None);
                     }
-                    let Some(path) = output::choose_path(h, true)? else {
+                    let Some(path) = output::choose_path(h, Some(self.review.format))? else {
                         return Ok(None);
                     };
-                    rec.save(&path)?;
-                    Ok(Some("录屏已保存为 MP4"))
+                    let rec = rec.clone();
+                    self.busy = true;
+                    cx.notify();
+                    cx.spawn_in(w, async move |view, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { rec.save(&path) })
+                            .await;
+                        let _ = view.update_in(cx, |this, w, cx| {
+                            this.busy = false;
+                            match result {
+                                Ok(()) => {
+                                    this.closing = true;
+                                    let _ = this.done.try_send(Finish::Message("录屏已保存"));
+                                    w.remove_window();
+                                }
+                                Err(e) => {
+                                    this.error = Some(e.to_string());
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                    Ok(None)
                 }
                 Product::Text(field) => {
                     if action != Action::Copy {
@@ -359,17 +383,15 @@ impl Overlay {
                         .text_size(px(13.))
                         .id("ocr-language")
                         .aria_description(self.ocr_tag.clone())
-                        .tooltip({
-                            let tag = self.ocr_tag.clone();
-                            move |_, cx| cx.new(|_| Tip(tag.clone())).into()
-                        })
-                        .child(format!(
-                            "本次识别 · {}",
+                        .min_w_0()
+                        .truncate()
+                        .child(clipped_text(
+                            "language",
                             match self.ocr_tag.split('-').next() {
-                                Some("zh") => "中文",
-                                Some("en") => "英文",
-                                _ => &self.ocr_tag,
-                            }
+                                Some("zh") => format!("本次识别 · 中文 ({})", self.ocr_tag),
+                                Some("en") => format!("本次识别 · 英文 ({})", self.ocr_tag),
+                                _ => format!("本次识别 · {}", self.ocr_tag),
+                            },
                         )),
                 )
             })
@@ -446,7 +468,6 @@ impl Overlay {
                     .rounded(px(12.))
                     .cursor_pointer()
                     .hover(|s| s.border_color(rgb(p.accent)))
-                    .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
                     .on_click(cx.listener(toggle))
                     .child(
                         img(original.clone())

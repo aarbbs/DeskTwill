@@ -4,6 +4,7 @@ mod icons;
 mod launcher;
 mod options;
 mod overlay;
+mod placement;
 mod text_field;
 mod theme;
 mod updates;
@@ -160,24 +161,44 @@ fn title(text: &'static str) -> Option<TitlebarOptions> {
     })
 }
 
+const DEFAULT_WIDTH: f32 = 1000.;
+const DEFAULT_HEIGHT: f32 = 640.;
+const MIN_WIDTH: f32 = 800.;
+const MIN_HEIGHT: f32 = 480.;
+
+// Reference viewport for the coordinate-based synthetic desktop scenarios.
+#[cfg(test)]
 const MAIN_WIDTH: u32 = 880;
+#[cfg(test)]
 const MAIN_HEIGHT: u32 = 580;
 
 fn launcher_bounds(work: Rect, dpi: u32) -> Bounds<gpui::Pixels> {
-    let scale = dpi as f32 / 96.;
-    let fit = |available: i32, wanted: u32| {
-        (available as f32 / scale - 16.)
-            .floor()
-            .clamp(1., wanted as f32)
-    };
-    let width = fit(work.width(), MAIN_WIDTH);
-    let height = fit(work.height(), MAIN_HEIGHT);
+    // Win32 reports device pixels. GPUI takes logical client bounds and adds
+    // the native resize frame, so leave room for it even on a small display.
+    let scale = dpi.max(96) as f32 / 96.;
+    let available = size(work.width() as f32 / scale, work.height() as f32 / scale);
+    let fit = |available: f32, wanted: f32| wanted.round().min((available - 32.).floor()).max(1.);
+    let width = fit(
+        available.width,
+        (available.width * 0.60).clamp(DEFAULT_WIDTH, 1280.),
+    );
+    let height = fit(
+        available.height,
+        (available.height * 0.72).clamp(DEFAULT_HEIGHT, 864.),
+    );
     Bounds::new(
         gpui::point(
-            px(((work.x + work.right) as f32 / scale - width) * 0.5),
-            px(((work.y + work.bottom) as f32 / scale - height) * 0.5),
+            px(work.x as f32 / scale + (available.width - width) * 0.5),
+            px(work.y as f32 / scale + (available.height - height) * 0.5),
         ),
         size(px(width), px(height)),
+    )
+}
+
+fn launcher_min_size(bounds: Bounds<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
+    size(
+        bounds.size.width.min(px(MIN_WIDTH)),
+        bounds.size.height.min(px(MIN_HEIGHT)),
     )
 }
 
@@ -187,19 +208,44 @@ fn launcher_fits_the_primary_work_area_at_high_scale() {
         (Rect::new(48, 0, 1366, 720), 120),
         (Rect::new(0, 80, 1920, 1080), 192),
         (Rect::new(0, 0, 1280, 1024), 192),
+        (Rect::new(0, 0, 1280, 672), 144),
+        (Rect::new(-1600, -300, 0, 600), 168),
+        (Rect::new(0, 0, 3840, 2080), 240),
     ] {
         let b = launcher_bounds(work, dpi);
         let scale = dpi as f32 / 96.;
-        assert!(b.left() >= px(work.x as f32 / scale) && b.top() >= px(work.y as f32 / scale));
+        let min = launcher_min_size(b);
+        assert!(min.width <= b.size.width && min.height <= b.size.height);
         assert!(
-            b.right() <= px(work.right as f32 / scale)
-                && b.bottom() <= px(work.bottom as f32 / scale)
+            b.left() >= px(work.x as f32 / scale + 15.)
+                && b.top() >= px(work.y as f32 / scale + 15.)
         );
+        assert!(
+            b.right() <= px(work.right as f32 / scale - 15.)
+                && b.bottom() <= px(work.bottom as f32 / scale - 15.)
+        );
+        assert!((b.center().x - px((work.x + work.right) as f32 / (2. * scale))).abs() < px(0.01));
+        assert!((b.center().y - px((work.y + work.bottom) as f32 / (2. * scale))).abs() < px(0.01));
     }
+}
+
+#[test]
+fn launcher_scales_with_logical_workspace_and_caps_large_displays() {
+    let desktop = launcher_bounds(Rect::new(0, 0, 1920, 1040), 96);
+    assert_eq!(desktop.size, size(px(1152.), px(749.)));
+    assert_eq!(desktop, launcher_bounds(Rect::new(0, 0, 3840, 2080), 192));
+    assert_eq!(launcher_min_size(desktop), size(px(800.), px(480.)));
     assert_eq!(
-        launcher_bounds(Rect::new(0, 0, 1920, 1040), 96).size,
-        size(px(880.), px(580.))
+        launcher_bounds(Rect::new(0, 0, 1366, 728), 96).size,
+        size(px(1000.), px(640.))
     );
+    assert_eq!(
+        launcher_bounds(Rect::new(0, 0, 3840, 2080), 96).size,
+        size(px(1280.), px(864.))
+    );
+    let small = launcher_bounds(Rect::new(0, 0, 1280, 720), 192);
+    assert_eq!(small.size, size(px(608.), px(328.)));
+    assert_eq!(launcher_min_size(small), small.size);
 }
 
 fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
@@ -212,10 +258,13 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         cx.bind_keys([overlay::loupe_binding()]);
         theme::Theme::init(cx, data_dir.as_ref().map(|dir| dir.join("theme.txt")));
         let foreground_check = desktop::foreground_check();
-        let mut prefs = data_dir
+        let (mut prefs, placement) = data_dir
             .as_deref()
             .and_then(|dir| crate::store::Store::open(dir).ok())
-            .and_then(|db| options::Options::load(&db).ok())
+            .map(|db| {
+                let prefs = options::Options::load(&db).unwrap_or_default();
+                (prefs, placement::Placement::load(&db))
+            })
             .unwrap_or_default();
         if foreground_check {
             // The script closes this non-interactive window with WM_CLOSE only.
@@ -233,22 +282,29 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         );
         #[cfg(test)]
         smoke::HOTKEY_THREAD.store(key.message_thread(), std::sync::atomic::Ordering::SeqCst);
-        let main_bounds = native::primary_workspace()
-            .map(|(r, dpi)| launcher_bounds(r, dpi))
-            .unwrap_or_else(|| {
-                Bounds::centered(
-                    None,
-                    size(px(MAIN_WIDTH as f32), px(MAIN_HEIGHT as f32)),
-                    cx,
-                )
-            });
+        let restored = placement
+            .filter(|_| !foreground_check)
+            .and_then(|p| p.restore(cx));
+        let display_id = restored.as_ref().map(|(id, _)| *id);
+        let main_bounds = restored.map(|(_, bounds)| bounds).unwrap_or_else(|| {
+            WindowBounds::Windowed(
+                native::primary_workspace()
+                    .map(|(r, dpi)| launcher_bounds(r, dpi))
+                    .unwrap_or_else(|| {
+                        Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx)
+                    }),
+            )
+        });
         let open = cx.open_window(
             WindowOptions {
                 titlebar: title("DeskTwill"),
-                window_bounds: Some(WindowBounds::Windowed(main_bounds)),
+                display_id,
+                window_bounds: Some(main_bounds),
                 show: !hidden && !foreground_check,
                 focus: !hidden && !foreground_check,
-                is_resizable: false,
+                is_resizable: true,
+                window_min_size: (!foreground_check)
+                    .then(|| launcher_min_size(main_bounds.get_bounds())),
                 ..Default::default()
             },
             move |window, cx| {
@@ -270,8 +326,8 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
                 if foreground_check
                     && native::show_test_window(
                         native::hwnd(w),
-                        MAIN_WIDTH as i32,
-                        MAIN_HEIGHT as i32,
+                        DEFAULT_WIDTH as i32,
+                        DEFAULT_HEIGHT as i32,
                     )
                     .is_err()
                 {

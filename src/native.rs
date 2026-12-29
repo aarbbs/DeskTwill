@@ -149,6 +149,16 @@ pub fn hwnd(window: &Window) -> HWND {
     }
 }
 
+// GPUI's Windows zoom_window always maximizes, even on a second click.
+pub fn toggle_maximize(window: &Window) {
+    let command = if window.is_maximized() {
+        SW_RESTORE
+    } else {
+        SW_MAXIMIZE
+    };
+    unsafe { ShowWindowAsync(hwnd(window), command) };
+}
+
 fn dwm_option(h: HWND, attribute: i32, value: i32) {
     unsafe {
         DwmSetWindowAttribute(h, attribute as u32, (&raw const value).cast(), 4);

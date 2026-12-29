@@ -13,7 +13,7 @@ mod toolbar;
 use super::{
     Action, Finish, Retry, Services,
     icons::{Icon, icon},
-    theme::{ButtonStyle, Palette, Theme, Tip, bgra, palette},
+    theme::{ButtonStyle, HoverHelp, Palette, Theme, bgra, clipped_text, palette},
     ui_font,
 };
 use crate::annotation::{self, Editor, Layout, Tool};
@@ -542,7 +542,7 @@ impl Render for Overlay {
             w,
         );
         let colors = palette(cx);
-        if self.mode == Mode::Video && self.studio.open && !self.busy {
+        if self.mode == Mode::Video && self.studio.drawer == studio::Drawer::Effects && !self.busy {
             self.rehearse(w, colors);
         }
         let m = self.map(w);
@@ -669,10 +669,9 @@ impl Render for Overlay {
                 .when(
                     committed && self.mode == Mode::Shot && self.editor.tool == Tool::Select,
                     |s| {
-                        s.tooltip(|_, cx| {
-                            cx.new(|_| Tip("方向键移动，Ctrl + 方向键调整大小。每次 1 像素，加按 Shift 改为 10 像素。"))
-                                .into()
-                        })
+                        s.aria_description(
+                            "方向键移动，Ctrl + 方向键调整大小，按住 Shift 每次调整 10 像素",
+                        )
                     },
                 )
                 .absolute()

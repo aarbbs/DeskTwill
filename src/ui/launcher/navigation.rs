@@ -401,11 +401,6 @@ impl Launcher {
             .count();
         let count = total.min(SLOTS);
         let sidebar = &self.settings.sidebar;
-        // On short work areas the outer workspace also scrolls. Keep the
-        // sortable viewport's bottom edge reachable without scrolling both.
-        let workspace = &self.library.workspace_scroll;
-        let clipped = px(super::super::MAIN_HEIGHT as f32) + workspace.offset().y
-            - workspace.bounds().size.height;
         let status = if let Some(drag) = &sidebar.drag {
             format!(
                 "第 {} 项 → 第 {} 项，共 {total} 项可排序",
@@ -421,7 +416,6 @@ impl Launcher {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .mb(clipped.clamp(px(0.), px(3. * STRIDE)))
                 .gap(px(10.))
                 .child(
                     div()
@@ -501,10 +495,11 @@ impl Launcher {
                         )
                     })
                     .when_some(arrow, |s, g| {
-                        s.w(px(COMPACT))
-                            .bg(rgb(p.panel))
-                            .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
-                            .child(icon(g, 17., if enabled { p.text } else { p.line }))
+                        s.w(px(COMPACT)).bg(rgb(p.panel)).child(icon(
+                            g,
+                            17.,
+                            if enabled { p.text } else { p.line },
+                        ))
                     })
                     .when(arrow.is_none(), |s| s.w(px(78.)).child(label))
             };
@@ -750,7 +745,7 @@ impl Launcher {
         div().flex_1().min_w_0().child(open)
     }
 
-    pub(super) fn home_panel(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn home_panel(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let entries = self.filtered_tools();
         let count = entries.len();
@@ -768,20 +763,26 @@ impl Launcher {
             .flex()
             .flex_col()
             .gap(px(12.));
+        // Each card needs room for the icon, title, shortcut and its scope.
+        let columns = ((width - 2. * PAGE_INSET + 12.) / 340.)
+            .floor()
+            .clamp(1., 4.) as usize;
         let mut entries = entries.into_iter();
         while let Some(entry) = entries.next() {
-            let second = entries
-                .next()
-                .map_or_else(|| div().flex_1(), |entry| self.home_card(entry, cx));
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(98.))
-                    .gap(px(12.))
-                    .child(self.home_card(entry, cx))
-                    .child(second),
-            );
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .h(px(98.))
+                .gap(px(12.))
+                .child(self.home_card(entry, cx));
+            for _ in 1..columns {
+                row = row.child(
+                    entries
+                        .next()
+                        .map_or_else(|| div().flex_1(), |entry| self.home_card(entry, cx)),
+                );
+            }
+            list = list.child(row);
         }
         let action = |id: &'static str, name: &'static str, glyph| {
             div()
@@ -953,11 +954,7 @@ impl Launcher {
                                 .max_w(px(224.))
                                 .truncate()
                                 .aria_label(first.clone())
-                                .tooltip({
-                                    let hint = first.clone();
-                                    move |_, cx| cx.new(|_| Tip(hint.clone())).into()
-                                })
-                                .child(first),
+                                .child(clipped_text("destination", first)),
                         )
                     }),
             )

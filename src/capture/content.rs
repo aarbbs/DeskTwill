@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     annotation::{self, Editor},
     output::save_png,
-    video::{Encoder, encoder_path},
+    video::Encoder,
 };
 use std::{os::windows::process::CommandExt, process::Command};
 const AREA: Rect = Rect::new(80, 80, 400, 260);
@@ -308,7 +308,7 @@ fn allowed_content_png_and_video() {
     crate::native::init();
     let w = Card::new();
     let temp = tempfile::tempdir().unwrap();
-    let mut enc = Encoder::start(320, 180).unwrap();
+    let mut enc = Encoder::start(320, 180, Default::default()).unwrap();
     let mut guard = Guard::default();
     let mut expected = Vec::new();
     let mut visible = 0;
@@ -358,7 +358,7 @@ fn allowed_content_png_and_video() {
     }
     drop(w);
     let rec = enc.finish().unwrap();
-    let data = Command::new(encoder_path().unwrap())
+    let data = Command::new(rec.ffmpeg())
         .args(["-v", "error", "-i"])
         .arg(&rec.path)
         .args(["-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"])

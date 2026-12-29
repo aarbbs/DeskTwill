@@ -509,7 +509,7 @@ fn sample_index(patched: bool) -> Catalog {
         published: "2026-12-28".into(),
         description: "仅在隔离测试中原样返回输入。".into(),
         changes: if patched {
-            "验证独立更新和离线读取版本日志。"
+            "验证插件独立更新，确保更新后离线仍可查看当前版本和全部历史版本的发布记录。"
         } else {
             "验证输入与输出的完整性。"
         }

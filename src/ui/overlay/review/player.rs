@@ -1,7 +1,7 @@
 use super::*;
 
-fn time(frame: u32) -> String {
-    let t = frame / FPS;
+fn time(frame: u32, fps: u32) -> String {
+    let t = frame / fps;
     format!("{:02}:{:02}", t / 60, t % 60)
 }
 impl Overlay {
@@ -16,7 +16,7 @@ impl Overlay {
         self.review.received = false;
         match r.decode(self.review.frame, play, self.review.audible) {
             Ok(stream) => self.review.stream = Some(stream),
-            Err(_) => self.error = Some("预览解码失败，仍可保存 MP4".into()),
+            Err(_) => self.error = Some("预览解码失败，仍可保存视频".into()),
         }
     }
     pub(super) fn play_pause(&mut self) {
@@ -69,7 +69,7 @@ impl Overlay {
                     || stream.playing
                         && matches!(&self.product,Some(Product::Video(r)) if self.review.frame+1<r.frames)
                 {
-                    self.error = Some("回放中断，仍可保存 MP4".into());
+                    self.error = Some("回放中断，仍可保存视频".into());
                 }
                 self.review.stop();
             }
@@ -145,7 +145,7 @@ impl Overlay {
                     20.,
                     p.primary.fg,
                 ))
-                .tooltip(move |_, cx| cx.new(|_| Tip(name)).into())
+                .aria_keyshortcuts("Space")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.play_pause();
                     cx.notify();
@@ -156,7 +156,7 @@ impl Overlay {
                 card(x + 61., controls, 60., 52.)
                     .text_color(rgb(p.text))
                     .text_size(px(13.))
-                    .child(time(if pct >= 1. { frames } else { frame })),
+                    .child(time(if pct >= 1. { frames } else { frame }, r.rate.fps())),
             );
         }
         stage = stage
@@ -191,7 +191,7 @@ impl Overlay {
                 card(end + 14., controls, 55., 52.)
                     .text_color(rgb(p.muted))
                     .text_size(px(13.))
-                    .child(time(frames)),
+                    .child(time(frames, r.rate.fps())),
             );
         if r.audio {
             stage = stage.child(
@@ -206,16 +206,7 @@ impl Overlay {
                         19.,
                         p.quiet.fg,
                     ))
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            Tip(if audible {
-                                "静音  M"
-                            } else {
-                                "播放录音  M"
-                            })
-                        })
-                        .into()
-                    })
+                    .aria_keyshortcuts("M")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_audio();
                         cx.notify();

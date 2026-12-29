@@ -283,13 +283,20 @@ impl Launcher {
                 w.focus(&self.focus, cx);
                 cx.notify()
             }
-            choice => self.finish_close(choice, false, cx),
+            choice => self.finish_close(choice, false, w, cx),
         }
     }
-    fn finish_close(&mut self, choice: Closing, remember: bool, cx: &mut Context<Self>) {
+    fn finish_close(
+        &mut self,
+        choice: Closing,
+        remember: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.save_before_close(cx) {
             return;
         }
+        self.remember_placement(w, cx);
         if choice == Closing::Tray && !self.tray.hide() {
             self.prompt = Some(Prompt::Close { remember: false });
             self.prompt_error = Some("托盘不可用，窗口已保留。可选择退出程序。".into());
@@ -309,7 +316,7 @@ impl Launcher {
         {
             self.prompt_error = Some("无法记住选择，请检查本地数据目录".into());
             self.prompt = Some(Prompt::Close { remember: false });
-            self.tray.restore();
+            self.tray.restore(w);
             cx.notify();
             return;
         }
@@ -380,6 +387,7 @@ impl Launcher {
                         Closing::Tray
                     },
                     r,
+                    w,
                     cx,
                 );
                 return;
@@ -504,7 +512,7 @@ impl Launcher {
                             self.item("取消", p.dismiss, Choice::Cancel, cx)
                                 .size(px(26.))
                                 .px_0()
-                                .tooltip(|_, cx| cx.new(|_| Tip("取消 · Esc")).into())
+                                .aria_keyshortcuts("Escape")
                                 .child(icon(Icon::Close, 16., p.muted)),
                         ),
                 )
@@ -728,9 +736,7 @@ impl Launcher {
                                     .ml(px(-5.))
                                     .gap(px(8.))
                                     .aria_selected(remember)
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| Tip("可在「设置 · 常规」中更改")).into()
-                                    })
+                                    .aria_description("可在「设置 · 常规」中更改")
                                     .child(check)
                                     .child("记住我的选择"),
                             )
@@ -738,14 +744,12 @@ impl Launcher {
                             .child(
                                 button("退出程序", Choice::Exit, p.secondary)
                                     .px(px(13.))
-                                    .aria_keyshortcuts("X")
-                                    .tooltip(|_, cx| cx.new(|_| Tip("退出程序 · X")).into()),
+                                    .aria_keyshortcuts("X"),
                             )
                             .child(
                                 button("最小化到托盘", Choice::Tray, p.primary)
                                     .px(px(13.))
-                                    .aria_keyshortcuts("T")
-                                    .tooltip(|_, cx| cx.new(|_| Tip("最小化到托盘 · T")).into()),
+                                    .aria_keyshortcuts("T"),
                             ),
                     )
             }

@@ -60,10 +60,12 @@ function Write-DeskTwillReleaseHistory($Manifest) {
 }
 $cache = Join-Path $root '.local'
 $previous = $env:RUSTUP_HOME
+$previousPath = $env:PATH
 Push-Location -LiteralPath $root
 try {
     $env:RUSTUP_HOME = Join-Path $cache 'rustup'
     New-Item -ItemType Directory -Force -Path $out, $cache, $history | Out-Null
+    & "$PSScriptRoot\toolchain.ps1"
     $sources = Join-Path $market 'src'
     New-Item -ItemType Directory -Force -Path $sources | Out-Null
     $plugins = @(Get-ChildItem -LiteralPath $sources -Directory | Sort-Object Name)
@@ -116,5 +118,6 @@ try {
     $entries | Select-Object id, version, api, sha256
 } finally {
     $env:RUSTUP_HOME = $previous
+    $env:PATH = $previousPath
     Pop-Location
 }

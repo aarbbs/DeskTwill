@@ -76,6 +76,7 @@ const SUB: usize = 0x4454;
 #[derive(Clone, Copy)]
 pub enum Action {
     Show,
+    RememberPlacement,
     Notes,
     History,
     Settings,
@@ -118,7 +119,7 @@ fn notify(h: HWND, action: u32) -> bool {
         Shell_NotifyIconW(action, &info) != 0
     }
 }
-pub fn show(h: HWND) {
+fn show(h: HWND) {
     unsafe {
         ShowWindow(
             h,
@@ -167,6 +168,7 @@ fn menu(h: HWND, (notes, history): (bool, bool)) -> Option<Action> {
 }
 struct Hook {
     plugins: std::cell::Cell<(bool, bool)>,
+    maximized: std::cell::Cell<bool>,
     tx: async_channel::Sender<Action>,
     taskbar: u32,
     installed: std::cell::Cell<bool>,
@@ -187,12 +189,14 @@ pub struct Tray {
     h: HWND,
     hook: Box<Hook>,
     attached: bool,
+    first_show: bool,
 }
 impl Tray {
     pub fn new(h: HWND) -> (Self, async_channel::Receiver<Action>) {
         let (tx, rx) = async_channel::unbounded();
         let hook = Box::new(Hook {
             plugins: Default::default(),
+            maximized: unsafe { IsZoomed(h) != 0 }.into(),
             tx,
             taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             installed: false.into(),
@@ -204,13 +208,39 @@ impl Tray {
                 SetPropW(h, wide(PROP).as_ptr(), h);
             }
         }
-        (Self { h, hook, attached }, rx)
+        (
+            Self {
+                h,
+                hook,
+                attached,
+                first_show: super::startup(),
+            },
+            rx,
+        )
     }
     pub fn set_plugins(&self, notes: bool, history: bool) {
         self.hook.plugins.set((notes, history));
     }
-    pub fn restore(&self) {
-        show(self.h)
+    pub fn restore(&mut self, window: &gpui::Window) {
+        if std::mem::take(&mut self.first_show) {
+            // GPUI defers the initial placement of a hidden login window until
+            // its first activation. A raw ShowWindow would bypass it.
+            window.activate_window();
+        } else {
+            show(self.h)
+        }
+    }
+    pub fn maximized_if_visible(&self) -> Option<bool> {
+        // Minimize and temporary capture/tray hides are not new placements.
+        unsafe {
+            (IsWindowVisible(self.h) != 0).then(|| {
+                if IsIconic(self.h) != 0 {
+                    self.hook.maximized.get()
+                } else {
+                    IsZoomed(self.h) != 0
+                }
+            })
+        }
     }
     pub fn install(&self) -> bool {
         #[cfg(test)]
@@ -282,6 +312,16 @@ unsafe extern "system" fn proc(
         // SetWindowSubclass and Drop run on this same thread. Do not hold the
         // reference across TrackPopupMenu, which may process nested messages.
         let hook = &*(data as *const Hook);
+        // Only queue a save after a drag or a change of maximize state, never
+        // once per WM_MOVE / WM_SIZE while dragging a resize handle.
+        let state_changed = match (msg, wp as u32) {
+            (WM_SIZE, SIZE_MAXIMIZED) => !hook.maximized.replace(true),
+            (WM_SIZE, SIZE_RESTORED) => hook.maximized.replace(false),
+            _ => false,
+        };
+        if msg == WM_EXITSIZEMOVE || state_changed {
+            let _ = hook.tx.try_send(Action::RememberPlacement);
+        }
         if msg == EVENT || msg == REOPEN {
             let tx = hook.tx.clone();
             let cmd = if msg == REOPEN {

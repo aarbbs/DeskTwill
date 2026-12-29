@@ -33,6 +33,51 @@ fn launcher_rect(h: HWND) -> (i32, i32, i32, i32) {
     assert_ne!(unsafe { GetWindowRect(h, &mut bounds) }, 0);
     (bounds.left, bounds.top, bounds.right, bounds.bottom)
 }
+
+fn client_size(h: HWND) -> (i32, i32) {
+    let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+    assert_ne!(unsafe { GetClientRect(h, &mut bounds) }, 0);
+    (bounds.right, bounds.bottom)
+}
+
+// The coordinate-driven scenarios need a stable client size. Account for
+// the invisible Windows resize frame surrounding the client area.
+fn resize_launcher(h: HWND, dpi: i32, width: u32, height: u32) {
+    let (left, top, right, bottom) = launcher_rect(h);
+    let (cw, ch) = client_size(h);
+    let (width, height) = (width as i32 * dpi / 96, height as i32 * dpi / 96);
+    let (work, _) = native::primary_workspace().unwrap();
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                work.x + 8,
+                work.y + 8,
+                width + right - left - cw,
+                height + bottom - top - ch,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    pause(180);
+    assert_eq!(client_size(h), (width, height));
+}
+
+#[cfg(feature = "visual-tests")]
+pub(super) fn assert_frame_size(w: &gpui::Window, frame: &image::RgbaImage) {
+    let size = w.viewport_size();
+    assert_eq!(
+        frame.width(),
+        (f32::from(size.width) * w.scale_factor()).round() as u32
+    );
+    assert_eq!(
+        frame.height(),
+        (f32::from(size.height) * w.scale_factor()).round() as u32
+    );
+}
+
 static CALLS: AtomicU32 = AtomicU32::new(0);
 pub(super) static TRAY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RETRIES: AtomicU32 = AtomicU32::new(0);
@@ -320,7 +365,7 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     tap(36, 507);
     tap(36, 230); // Leave settings via the rail, preserving the selected draft.
     assert_eq!(launcher_rect(h), bounds);
-    tap(695, 153);
+    tap(699, 153);
     assert!(db.index(Filter::Notes, "").unwrap()[0].pinned);
     tap(815, 153);
     preview();
@@ -329,7 +374,7 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     tap(704, 94);
     assert!(db.recording().unwrap().is_none());
     preview();
-    tap(578, 334);
+    tap(578, 348);
     let generation = db.recording().unwrap().expect("explicit opt-in");
     db.record(generation, Clip::Text("会议室 3A  ·  下午两点".into()))
         .unwrap();
@@ -421,8 +466,12 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     tap(704, 94);
     assert!(db.recording().unwrap().is_none());
     tap(704, 94);
-    tap(578, 334);
-    let generation = db.recording().unwrap().unwrap();
+    preview();
+    tap(578, 348);
+    let generation = db
+        .recording()
+        .unwrap()
+        .expect("history re-enabled after confirmation");
     tap(36, 444);
     tap(752, 387); // Disable the history plugin while recording.
     assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
@@ -548,6 +597,18 @@ fn exercise(theme_path: &std::path::Path) {
     let h = wait(MAIN);
     let dpi = unsafe { GetDpiForWindow(h) } as i32;
     println!("GPUI launcher at {dpi} dpi");
+    let (work, scale) = native::primary_workspace().unwrap();
+    let expected = launcher_bounds(work, scale).size;
+    let (cw, ch) = client_size(h);
+    println!("Initial client size {cw} x {ch}, expected {expected:?} logical pixels");
+    assert!((cw as f32 - f32::from(expected.width) * dpi as f32 / 96.).abs() <= 2.);
+    assert!((ch as f32 - f32::from(expected.height) * dpi as f32 / 96.).abs() <= 2.);
+    let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+    assert_eq!(
+        style & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+        WS_THICKFRAME | WS_MAXIMIZEBOX
+    );
+    resize_launcher(h, dpi, MAIN_WIDTH, MAIN_HEIGHT);
     let clipboard = unsafe { GetClipboardSequenceNumber() };
     assert!(!theme_path.exists());
     for _ in 0..80 {
@@ -599,6 +660,18 @@ fn exercise(theme_path: &std::path::Path) {
     assert!(db.recording().unwrap().is_none());
     assert_eq!(db.limit().unwrap(), 1000);
     println!("Welcome accepted with no automatic opt-in");
+    press(813, 30);
+    assert_ne!(unsafe { IsZoomed(h) }, 0);
+    press(client_size(h).0 * 96 / dpi - 67, 30);
+    assert_eq!(unsafe { IsZoomed(h) }, 0);
+    assert_eq!(launcher_rect(h), bounds);
+    for (width, height) in [(800, 480), (1152, 748)] {
+        resize_launcher(h, dpi, width, height);
+        #[cfg(feature = "visual-tests")]
+        preview();
+    }
+    resize_launcher(h, dpi, MAIN_WIDTH, MAIN_HEIGHT);
+    println!("Verified adaptive launch size, maximize, restore and manual resize");
     press(43, 564);
     preview();
     key(h, VK_ESCAPE);
@@ -900,6 +973,24 @@ fn exercise(theme_path: &std::path::Path) {
     launcher::packages::stage_sample(true, "test-echo");
     press(810, 515);
     preview();
+    #[cfg(feature = "visual-tests")]
+    {
+        // The update notes on the first card overflow its single line.
+        let market_frame = || {
+            image::open(".local/previews/market-available.png")
+                .unwrap()
+                .to_rgba8()
+        };
+        let before = market_frame();
+        mouse(h, WM_MOUSEMOVE, 204 * dpi / 96, 173 * dpi / 96);
+        pause(1100);
+        key(h, VK_F10);
+        pause(200);
+        let after = market_frame();
+        assert_local_change(&before, &after, &[[176, 178, 610, 330]]);
+        println!("Clipped plugin notes surfaced below the hovered row");
+        preview();
+    }
     press(565, 162); // Preview an update without adding it to local history.
     assert_eq!(packages.plugin_history("test-echo").unwrap().len(), 1);
     press(628, 172); // Update directly from this plugin's log.
@@ -1252,6 +1343,67 @@ fn type_text(h: HWND, text: &str) {
         pause(40);
     }
 }
+fn configure_video(h: HWND) {
+    // Mic, pointer, click halo and shortcut display are one click each.
+    for x in [119, 161, 203, 245] {
+        click(h, x, 380);
+    }
+    click(h, 348, 380); // Frame rate drawer
+    click(h, 438, 428); // 60 fps
+    click(h, 286, 380); // Effect styles and rehearsal
+    click(h, 432, 380);
+}
+
+fn exercise_panel(panel: HWND) {
+    let border = wait("DeskTwill · 录制边界");
+    assert!(native::aligned(border, Rect::new(190, 190, 550, 390)));
+    assert!(!find("DeskTwill · 演示反馈", true).is_null());
+    click(panel, 194, 31);
+    pause(300);
+    assert!(find("DeskTwill · 演示反馈", true).is_null());
+    click(panel, 194, 31);
+    pause(260);
+    click(panel, 30, 73);
+    pause(180);
+    click(panel, 30, 73);
+    pause(250);
+    click(panel, 318, 73); // disable for rest of session
+    pause(180);
+    click(panel, 380, 72); // turn off key demonstration
+    click(panel, 343, 25);
+}
+
+fn exercise_review(h: HWND) {
+    const SHOT: &str = "DeskTwill · 截图";
+    key(h, VK_SPACE);
+    let started = Instant::now();
+    while OBSERVED.load(Ordering::SeqCst) & 512 == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "no decoded playback frame"
+        );
+        pause(40);
+    }
+    key(h, VK_SPACE);
+    pause(160);
+    drag(h, &[(250, 560), (385, 560), (506, 560)]);
+    pause(400);
+    click(h, 782, 622); // Choose MKV before opening the native dialog.
+    pause(120);
+    click(h, 893, 622);
+    let dialog = wait("保存录屏");
+    unsafe {
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+    }
+    pause(300);
+    assert!(find("保存录屏", true).is_null());
+    click(h, 940, 56); // Closing asks first, keeping the MP4 available.
+    pause(150);
+    assert_eq!(find(SHOT, true), h);
+    click(h, 940, 56);
+    println!("Video stopped, review dismissed, recording discarded");
+}
+
 fn edit_and_review() {
     const SHOT: &str = "DeskTwill · 截图";
     const PANEL: &str = "DeskTwill · 采集中";
@@ -1437,14 +1589,7 @@ fn edit_and_review() {
         }
         drag(h, &[(140, 140), (500, 340)]);
         if mode == 548 {
-            click(h, 250, 380);
-            click(h, 336, 380);
-            for x in [125, 235] {
-                click(h, x, 436);
-            }
-            click(h, 380, 510);
-            click(h, 385, 436);
-            click(h, 432, 380);
+            configure_video(h);
         } else {
             let automatic = CALLS.load(Ordering::SeqCst) == 11;
             if automatic {
@@ -1500,24 +1645,9 @@ fn edit_and_review() {
             click(panel, 274, 31);
         } else {
             if mode == 548 {
-                let border = wait("DeskTwill · 录制边界");
-                assert!(native::aligned(border, Rect::new(190, 190, 550, 390)));
-                assert!(!find("DeskTwill · 演示反馈", true).is_null());
-                click(panel, 194, 31);
-                pause(300);
-                assert!(find("DeskTwill · 演示反馈", true).is_null());
-                click(panel, 194, 31);
-                pause(260);
-                click(panel, 310, 73);
-                pause(180);
-                click(panel, 310, 73);
-                pause(250);
-                click(panel, 381, 73); // disable for rest of session
-                pause(180);
-                click(panel, 380, 72); // turn off key demonstration
-                click(panel, 343, 25);
+                exercise_panel(panel);
             } else {
-                click(panel, 274, 31);
+                click(panel, 274, 31); // copy on the narrower scroll panel
             }
         }
         if mode == 467 {
@@ -1539,33 +1669,7 @@ fn edit_and_review() {
                 );
                 println!("Manual scroll copied exact stitched pixels with a single click");
             }
-            10 => {
-                key(h, VK_SPACE);
-                let started = Instant::now();
-                while OBSERVED.load(Ordering::SeqCst) & 512 == 0 {
-                    assert!(
-                        started.elapsed() < Duration::from_secs(6),
-                        "no decoded playback frame"
-                    );
-                    pause(40);
-                }
-                key(h, VK_SPACE);
-                pause(160);
-                drag(h, &[(250, 560), (385, 560), (506, 560)]);
-                pause(400);
-                click(h, 893, 622);
-                let dialog = wait("保存录屏");
-                unsafe {
-                    PostMessageW(dialog, WM_CLOSE, 0, 0);
-                }
-                pause(300);
-                assert!(find("保存录屏", true).is_null());
-                click(h, 940, 56); // Closing asks first, keeping the MP4 available.
-                pause(150);
-                assert_eq!(find(SHOT, true), h);
-                click(h, 940, 56);
-                println!("Video stopped, review dismissed, recording discarded");
-            }
+            10 => exercise_review(h),
             11 => {
                 assert_eq!(AUTO_COPIES.load(Ordering::SeqCst), 2);
                 assert_eq!(OUTPUT.lock().unwrap().len(), 6);
@@ -1589,6 +1693,7 @@ fn edit_and_review() {
     click(h, 432, 380);
     let panel = wait(PANEL);
     assert!(!find("DeskTwill · 录制边界", true).is_null());
+    pause(750); // Wait for the first frame after extracting the embedded encoder.
     key(panel, VK_ESCAPE);
     assert_eq!(wait(SHOT), h);
     assert!(find("DeskTwill · 录制边界", false).is_null());
@@ -1649,6 +1754,61 @@ fn edit_and_review() {
         );
         UnregisterHotKey(std::ptr::null_mut(), 93);
     }
+}
+
+// A separate process, so the GPUI event loop runs only once per executable.
+#[cfg(feature = "visual-tests")]
+#[test]
+#[ignore = "focused recording flow via build.ps1 -VideoPreview"]
+fn recording_preview() {
+    let settings = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(settings.path()).unwrap();
+    options::Options {
+        onboarded: true,
+        plugins: [(String::from("capture"), true)].into(),
+        closing: options::Closing::Exit,
+        manual_only: true,
+        ..Default::default()
+    }
+    .save(&db)
+    .unwrap();
+    drop(db);
+    CALLS.store(9, Ordering::SeqCst);
+    let driver = thread::spawn(|| {
+        let main = wait("DeskTwill");
+        let result = std::panic::catch_unwind(|| {
+            trigger();
+            let h = wait("DeskTwill · 截图");
+            assert_eq!(unsafe { GetDpiForWindow(h) }, 96);
+            key(h, VK_F3);
+            pause(120);
+            drag(h, &[(140, 140), (500, 340)]);
+            configure_video(h);
+            let panel = wait("DeskTwill · 采集中");
+            pause(1200);
+            exercise_panel(panel);
+            assert_eq!(wait("DeskTwill · 截图"), h);
+            exercise_review(h);
+            pause(250);
+            assert!(find("DeskTwill · 截图", true).is_null());
+            assert_eq!(OBSERVED.load(Ordering::SeqCst) & (63 | 512), 63 | 512);
+        });
+        unsafe {
+            PostMessageW(main, WM_CLOSE, 0, 0);
+        }
+        result
+    });
+    launch(
+        Services {
+            capture: synthetic,
+            recover,
+            publish: sink,
+            on_window: |_, _, _| Box::new(()),
+        },
+        Some(settings.path().to_owned()),
+    );
+    driver.join().unwrap().unwrap();
+    crate::video::compare_demo();
 }
 
 #[test]

@@ -2,10 +2,11 @@
 mod player;
 use super::*;
 use crate::ui::theme::Button;
-use crate::video::{FPS, Playback};
+use crate::video::{Format, Playback};
 
 #[derive(Default)]
 pub(super) struct Review {
+    pub(super) format: Format,
     drag: Option<(Rect, bool)>,
     stream: Option<Playback>,
     frame: u32,
@@ -67,8 +68,8 @@ impl Overlay {
         let play = self.review.playing();
         match e.keystroke.key.as_str() {
             "space" => self.play_pause(),
-            "left" => self.seek(position.saturating_sub(5 * FPS), play),
-            "right" => self.seek((position + 5 * FPS).min(end), play),
+            "left" => self.seek(position.saturating_sub(5 * rec.rate.fps()), play),
+            "right" => self.seek((position + 5 * rec.rate.fps()).min(end), play),
             "home" => self.seek(0, play),
             "end" => self.seek(end, false),
             "m" if rec.audio => self.toggle_audio(),
@@ -108,9 +109,10 @@ impl Overlay {
             unreachable!()
         };
         let meta = format!(
-            "{} × {}  ·  MP4  ·  {}",
+            "{} × {}  ·  {} fps  ·  {}",
             r.size.0,
             r.size.1,
+            r.rate.fps(),
             if r.audio { "含录音" } else { "无声" }
         );
         let back = match self.discard {
@@ -180,7 +182,7 @@ impl Overlay {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("录屏预览"),
                     )
-                    .when(width > 570., |s| {
+                    .when(width > 650., |s| {
                         s.child(
                             div()
                                 .text_size(px(13.))
@@ -196,6 +198,7 @@ impl Overlay {
             || report.contains("失败")
             || report.contains("异常")
             || report.contains("移动");
+        let report = format!("{report}  ·  {}", r.codec);
         let color = if issue { p.warning } else { p.muted };
         root = root.child(
             card(x + width - 234., y + 14., 214., 36.)
@@ -221,38 +224,74 @@ impl Overlay {
                         } else {
                             "录制详情"
                         })
-                        .tooltip(move |_, cx| cx.new(|_| TipReport(report.clone())).into()),
+                        .help_tip(format!("帧统计   {report}")),
                 )
                 .child(self.close_button(34., cx)),
         );
-        let footer =
-            card(x + 18., bottom, width - 36., 68.)
-                .gap(px(10.))
-                .child(
-                    button(
-                        back,
-                        Icon::Back,
-                        if self.discard.is_some() {
-                            p.danger
-                        } else {
-                            p.secondary
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.leave(this.discard.unwrap_or(Exit::Back), w, cx)
+        let footer = card(x + 18., bottom, width - 36., 68.)
+            .gap(px(10.))
+            .child(
+                button(
+                    back,
+                    Icon::Back,
+                    if self.discard.is_some() {
+                        p.danger
+                    } else {
+                        p.secondary
+                    },
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.leave(this.discard.unwrap_or(Exit::Back), w, cx)
+                })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .text_color(rgb(p.muted))
+                    .pl(px(6.))
+                    .when(width >= 820., |s| s.child(hint)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(3.))
+                    .gap(px(2.))
+                    .rounded(px(10.))
+                    .bg(rgb(p.base))
+                    .children(Format::ALL.into_iter().map(|format| {
+                        let selected = self.review.format == format;
+                        let style = if selected { p.selected } else { p.quiet };
+                        div()
+                            .id(format.label())
+                            .aria_label(format.label())
+                            .aria_toggled(selected.into())
+                            .keyboard_button(style.pending(self.busy), 1)
+                            .rounded(px(7.))
+                            .h(px(32.))
+                            .px(px(if width > 500. { 11. } else { 5. }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.))
+                            .child(format.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.busy {
+                                    this.review.format = format;
+                                    this.error = None;
+                                    cx.notify();
+                                }
+                            }))
                     })),
+            )
+            .child(
+                button(
+                    if self.busy { "保存中…" } else { "保存" },
+                    Icon::Save,
+                    p.primary.pending(self.busy),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(13.))
-                        .text_color(rgb(p.muted))
-                        .pl(px(6.))
-                        .when(width >= 730., |s| s.child(hint)),
-                )
-                .child(button("保存 MP4", Icon::Save, p.primary).on_click(
-                    cx.listener(|this, _, w, cx| this.publish_product(Action::Save, w, cx)),
-                ));
+                .on_click(cx.listener(|this, _, w, cx| this.publish_product(Action::Save, w, cx))),
+            );
         if let Some(msg) = self.error.as_deref().or(r.warning) {
             root = root.child(
                 card(x + 24., y + header + 10., width - 48., 36.)
@@ -274,23 +313,5 @@ impl Overlay {
             );
         }
         root.child(footer)
-    }
-}
-struct TipReport(String);
-impl Render for TipReport {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(cx);
-        div()
-            .rounded(px(8.))
-            .px(px(12.))
-            .py(px(8.))
-            .font(ui_font())
-            .text_size(px(13.))
-            .text_color(rgb(p.text))
-            .bg(rgb(p.panel))
-            .border_1()
-            .border_color(rgb(p.line))
-            .shadow_md()
-            .child(format!("帧统计   {}", self.0))
     }
 }

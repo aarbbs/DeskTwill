@@ -111,7 +111,7 @@ pub struct Button {
 }
 
 impl Button {
-    fn enabled(self) -> bool {
+    pub(super) fn enabled(self) -> bool {
         self.feedback.is_some()
     }
     pub fn with_fill(self, fill: u32) -> Self {
@@ -298,11 +298,41 @@ pub(super) const DARK: Palette = Palette {
     disabled: Button::disabled(0x81889e, 0x2b2f3e),
 };
 
-pub struct Tip<T = &'static str>(pub T);
-impl<T: IntoElement + Clone + 'static> Render for Tip<T> {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+// Reserve hover help for unlabeled actions and consequences the control cannot convey.
+pub(super) trait HoverHelp {
+    fn help_tip(self, text: impl Into<gpui::SharedString>) -> Self;
+}
+
+impl HoverHelp for Stateful<Div> {
+    fn help_tip(self, text: impl Into<gpui::SharedString>) -> Self {
+        let text = text.into();
+        self.tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
+            .tooltip_show_delay(std::time::Duration::from_millis(850))
+    }
+}
+
+// Compare the final shaped text only on hover. Character counts cannot predict
+// how much space a mixed CJK/Latin label needs after a resize.
+pub(super) fn clipped_text(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<gpui::SharedString>,
+) -> gpui::InteractiveText {
+    let text = text.into();
+    let label = gpui::StyledText::new(text.clone());
+    let layout = label.layout().clone();
+    gpui::InteractiveText::new(id, label).tooltip(move |_, _, cx| {
+        (layout.text() != text.as_ref()).then(|| cx.new(|_| Tip(text.clone())).into())
+    })
+}
+
+struct Tip(gpui::SharedString);
+impl Render for Tip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        div()
+        // GPUI anchors the tooltip at the pointer and flips near the bottom.
+        // Clear the hovered row on either side, except in shallow floating panels.
+        let gap = ((f32::from(window.viewport_size().height) - 80.) / 4.).clamp(0., 32.);
+        let bubble = div()
             .max_w(px(360.))
             .rounded(px(6.))
             .px(px(10.))
@@ -315,7 +345,8 @@ impl<T: IntoElement + Clone + 'static> Render for Tip<T> {
             .text_size(px(13.))
             .text_color(rgb(p.text))
             .shadow_md()
-            .child(self.0.clone())
+            .child(self.0.clone());
+        div().py(px(gap)).child(bubble)
     }
 }
 

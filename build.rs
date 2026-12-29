@@ -1,4 +1,8 @@
+#[path = "scripts/ffmpeg.rs"]
+mod ffmpeg;
+
 fn main() {
+    ffmpeg::bundle(".");
     println!("cargo:rerun-if-changed=assets/desktwill.rc");
     println!("cargo:rerun-if-changed=assets/desktwill.ico");
     embed_resource::compile(

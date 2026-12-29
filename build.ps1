@@ -1,12 +1,14 @@
 [CmdletBinding()]
-param([switch]$Benchmark, [switch]$SeedPreview, [switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [string]$TestDesktop, [switch]$Foreground)
+param([switch]$Benchmark, [switch]$SeedPreview, [switch]$CheckMarket, [switch]$Check, [switch]$Smoke, [switch]$Previews, [switch]$VideoPreview, [string]$TestDesktop, [switch]$Foreground)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
 $surfaceTest = 'capture::content::allowed_window_surface'
 $marketTest = 'ui::launcher::packages::tests::published_market_installs_and_reopens'
 $suite = $Check -or $Smoke -or $Previews
-$extended = $Smoke -or $Previews
+$extended = $Smoke -or $Previews -or $VideoPreview
+$videoTest = 'ui::smoke::recording_preview'
+if ($VideoPreview -and ($suite -or $Foreground -or $CheckMarket -or $Benchmark -or $SeedPreview)) { throw 'Run -VideoPreview separately' }
 if ($extended -or $Foreground -or $TestDesktop) {
     if (-not ('DeskTwillTestDesktop' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'scripts\TestDesktop.cs')
@@ -55,11 +57,8 @@ try {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $paths[$name], 'Process')
     }
-    $channel = (Select-String -Path 'rust-toolchain.toml' -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-    $toolchain = "$channel-x86_64-pc-windows-msvc"
-    if (-not (Test-Path -LiteralPath "$env:RUSTUP_HOME\toolchains\$toolchain\bin\cargo.exe")) {
-        Invoke-DeskTwillBuildTool rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','rustfmt,clippy','--no-self-update')
-    }
+    $previous['PATH'] = $env:PATH
+    & "$PSScriptRoot\scripts\toolchain.ps1"
     if ($Benchmark -or $SeedPreview) {
         if ($suite -or $Foreground -or $TestDesktop -or $CheckMarket -or ($Benchmark -and $SeedPreview)) { throw 'Run the performance and preview jobs separately' }
         $case = if ($Benchmark) { 'performance_baseline' } else { 'seed_preview' }
@@ -74,13 +73,23 @@ try {
         if (-not ($result -match '^test result: ok\. 1 passed;')) { throw 'Expected one successful live market test' }
         return
     }
+    if ($VideoPreview) {
+        if ($TestDesktop) {
+            Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill','--features','visual-tests',$videoTest,'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
+            if (-not ($result -match '^test result: ok\. 1 passed;')) { throw 'Expected one recording preview' }
+        } else {
+            New-Item -ItemType Directory -Force -Path '.local\previews' | Out-Null
+            [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, '-VideoPreview')
+        }
+        return
+    }
     # Only jobs that can show unbounded windows or grab input need this worker.
     if ($TestDesktop) {
         $features = @()
         if ($Previews) { $features = @('--features','visual-tests') }
         Write-Output "Running extended tests on $TestDesktop (non-input desktop)"
         Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features +
-            @('--','--ignored','--nocapture','--test-threads=1','--skip',$surfaceTest,'--skip',$marketTest,'--skip','ui::launcher::packages::lab::')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
+            @('--','--ignored','--nocapture','--test-threads=1','--skip',$videoTest,'--skip',$surfaceTest,'--skip',$marketTest,'--skip','ui::launcher::packages::lab::')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
         return
     }
     Invoke-DeskTwillBuildTool rustc @('-Vv')

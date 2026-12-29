@@ -11,6 +11,7 @@ visual-tests = ["gpui_platform/test-support"]
 
 [dependencies]
 anyhow = "1"
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,6 +56,8 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [build-dependencies]
+sha2 = "0.11"
+zip = { version = "9.10", default-features = false }
 embed-resource = "3"
 
 [profile.dev]

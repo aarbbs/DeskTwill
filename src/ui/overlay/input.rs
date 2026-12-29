@@ -105,7 +105,7 @@ impl Overlay {
             return;
         }
         if self.busy {
-            if k == "escape" && !e.is_held {
+            if k == "escape" && !e.is_held && self.mode != Mode::Video {
                 self.command(Action::Cancel, w, cx);
             }
             return;
@@ -162,30 +162,23 @@ impl Overlay {
                 }
                 match k {
                     "tab" => {
-                        let slots: &[usize] = if self.studio.open {
-                            &[2, 1, 3, 4, 5, 6, 7, 8, 9]
-                        } else {
-                            &[2, 1, 9]
-                        };
-                        let here = slots.iter().position(|&i| i == self.studio.slot);
-                        self.studio.slot = slots[here.map_or(0, |i| {
-                            (i + if shift { slots.len() - 1 } else { 1 }) % slots.len()
-                        })];
+                        self.studio.advance(shift);
                         cx.notify();
                         return;
                     }
                     "space" | "enter" => {
-                        if matches!(self.studio.slot, 0 | 9) {
+                        let control = self.studio.slot.unwrap_or(studio::Control::Start);
+                        if control == studio::Control::Start {
                             self.start_live(w, cx)
                         } else {
-                            self.studio_toggle(self.studio.slot - 1);
+                            self.studio_toggle(control);
                             cx.notify()
                         }
                         return;
                     }
-                    "escape" if self.studio.open => {
-                        self.studio.open = false;
-                        self.studio.slot = 0;
+                    "escape" if self.studio.drawer != studio::Drawer::Closed => {
+                        self.studio.drawer = studio::Drawer::Closed;
+                        self.studio.slot = None;
                         cx.notify();
                         return;
                     }

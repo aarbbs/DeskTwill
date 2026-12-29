@@ -166,6 +166,23 @@ impl Market {
         cards
     }
 
+    pub(super) fn plugin_counts(&self, prefs: &Options) -> (usize, usize) {
+        // Preferences can still contain IDs of built-ins removed from the catalog.
+        let native = plugins::CATALOG
+            .into_iter()
+            .filter_map(|p| prefs.plugins.get(p.id).copied());
+        let packages = self
+            .depot
+            .installed
+            .values()
+            .map(|(m, on)| *on && m.api == packages::API);
+        native
+            .chain(packages)
+            .fold((0, 0), |(enabled, installed), on| {
+                (enabled + usize::from(on), installed + 1)
+            })
+    }
+
     pub(super) fn news(&self, prefs: &Options) -> Option<String> {
         let cards = self.cards(prefs);
         let updates = cards.iter().filter(|c| c.visible(Tab::Updates)).count();
@@ -827,7 +844,10 @@ impl Launcher {
                                     .truncate()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(card.name.to_owned()),
+                                    .child(clipped_text(
+                                        gpui::SharedString::from(format!("name-{}", card.id)),
+                                        card.name.to_owned(),
+                                    )),
                             )
                             .child(div().flex_none().text_color(rgb(p.muted)).child(version))
                             .when(
@@ -868,13 +888,10 @@ impl Launcher {
                             .line_height(px(20.))
                             .id(gpui::SharedString::from(format!("detail-{}", card.id)))
                             .aria_label(format!("{}，{}", card.name, detail))
-                            .tooltip({
-                                let full = format!("{}\n{}", card.name, detail);
-                                move |_, cx| cx.new(|_| Tip(full.clone())).into()
-                            })
                             .line_clamp(if compact { 1 } else { 2 })
+                            .text_ellipsis()
                             .text_size(px(13.))
-                            .child(detail),
+                            .child(clipped_text("description", detail)),
                     ),
             )
             .child(actions)
@@ -889,6 +906,7 @@ mod tests {
     fn native_installation_is_distinct_from_activation() {
         let market = Market::default();
         let mut prefs = Options::default();
+        prefs.plugins.insert("text-count".into(), true);
         let count = |prefs: &Options, tab| {
             market
                 .cards(prefs)
@@ -896,12 +914,17 @@ mod tests {
                 .filter(|c| c.visible(tab))
                 .count()
         };
+        assert_eq!(market.plugin_counts(&prefs), (3, 3));
         assert_eq!(count(&prefs, Tab::Installed), 3);
         assert_eq!(count(&prefs, Tab::Enabled(false)), 0);
         prefs.plugins.insert("notes".into(), false);
+        assert_eq!(market.plugin_counts(&prefs), (2, 3));
         assert_eq!(count(&prefs, Tab::Installed), 3);
         assert_eq!(count(&prefs, Tab::Enabled(false)), 1);
-        prefs.plugins.clear();
+        for plugin in plugins::CATALOG {
+            prefs.plugins.remove(plugin.id);
+        }
+        assert_eq!(market.plugin_counts(&prefs), (0, 0));
         assert_eq!(count(&prefs, Tab::Installed), 0);
         assert_eq!(count(&prefs, Tab::All), 3);
     }
@@ -963,6 +986,7 @@ mod tests {
             .depot
             .installed
             .insert(id.clone(), (entry.clone(), false));
+        assert_eq!(market.plugin_counts(&prefs), (3, 4));
         entry.version.patch = 10;
         market.depot.catalog.insert(id.clone(), entry.clone());
         assert_eq!(market.news(&prefs).as_deref(), Some("1 个插件可更新"));

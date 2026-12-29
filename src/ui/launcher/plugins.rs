@@ -83,7 +83,7 @@ pub(super) static CLIPS: Plugin = Plugin {
     id: "clipboard",
     version: "1.2.0",
     title: "剪贴板",
-    description: "查找并复用复制过的文字和图片。记录内容需单独授权。",
+    description: "查找和复用文字、图片。记录内容需单独授权。",
     change: Some(Change {
         published: "2026-12-29",
         added: false,

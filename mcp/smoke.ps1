@@ -33,6 +33,21 @@ function Invoke-DeskTwillTool([string]$Name, [hashtable]$Arguments = @{}) {
     $result = Invoke-DeskTwillRpc 'tools/call' @{ name = $Name; arguments = $Arguments }
     $result.structuredContent
 }
+function Test-DeskTwillHover([string]$Id, $Bounds, [bool]$ExpectTip) {
+    # On a static scene only a delayed tooltip should change the hovered frame.
+    if (-not $Bounds) { throw "Missing hover target $Id" }
+    Invoke-DeskTwillTool 'pointer_move' @{
+        x = $Bounds.x + [Math]::Min(16, $Bounds.width / 2)
+        y = $Bounds.y + [Math]::Min(10, $Bounds.height / 2)
+    } | Out-Null
+    Start-Sleep -Milliseconds 90
+    $before = (Invoke-DeskTwillTool 'execute_app_command' @{ name = 'render_preview'; arguments = @{} }).result.output
+    Start-Sleep -Milliseconds 1100
+    $after = (Invoke-DeskTwillTool 'execute_app_command' @{ name = 'render_preview'; arguments = @{} }).result.output
+    $changed = (Get-FileHash -LiteralPath $before.path).Hash -ne (Get-FileHash -LiteralPath $after.path).Hash
+    if ($changed -ne $ExpectTip) { throw "Unexpected delayed hover for $Id. Compare $($before.path) and $($after.path)" }
+    "Verified hover for $Id, delayed tip = $changed"
+}
 function Wait-DeskTwillWindow([string]$Role, [bool]$Present) {
     for ($i = 0; $i -lt 50; $i++) {
         $apps = (Invoke-DeskTwillTool 'list_apps').apps
@@ -71,6 +86,7 @@ try {
         $homeNodes.'截图'.bounds.y -ge $homeNodes.'便签'.bounds.y -or
         $homeNodes.'便签'.bounds.y -ge $homeNodes.'剪贴板'.bounds.y) { throw 'Fresh sidebar must show capture, notes and clipboard in order' }
     if (-not $homeNodes.'host-version' -or -not $homeNodes.'host-updates') { throw 'Missing host status bar' }
+    Test-DeskTwillHover 'settings' $homeNodes.settings.bounds $false
     Invoke-DeskTwillTool 'click_element' @{ id = 'host-version' } | Out-Null
     Invoke-DeskTwillTool 'wait_for_element' @{ query = '知道了'; timeout_ms = 3000 } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
@@ -146,6 +162,7 @@ try {
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Plugin changes still unread' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    Test-DeskTwillHover 'detail-capture' $market.'detail-capture'.bounds $false
     if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes') { throw 'Unexpected plugin catalog' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-n' } | Out-Null
@@ -282,6 +299,8 @@ try {
     if ($preview.width -ne 1000 -or $preview.height -ne 680 -or
         (Get-Item -LiteralPath $preview.path).Length -lt 1024) { throw 'Invalid GPUI preview' }
     "GPUI preview $($preview.path)"
+    $rectangle = $controls | Where-Object { $_.label -eq '矩形' }
+    Test-DeskTwillHover '矩形' $rectangle.bounds $true
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'f2' } | Out-Null
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.loupe) { throw 'Loupe remained in scroll mode' }
     $manual = (Invoke-DeskTwillTool 'wait_for_element' @{ query = '手动滚动'; exact = $true; timeout_ms = 3000 }).element

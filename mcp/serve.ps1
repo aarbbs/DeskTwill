@@ -12,6 +12,7 @@ $env:CARGO_TARGET_DIR = Join-Path $cache 'mcp-target'
 $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:TMP = $env:TEMP = $cache
+& "$root\scripts\toolchain.ps1"
 $tools = Join-Path $cache 'mcp-tools'
 $serverExe = Join-Path $tools 'bin\gpui-mcp.exe'
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'

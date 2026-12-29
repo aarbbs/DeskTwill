@@ -116,11 +116,11 @@ public static class DeskTwillTestDesktop
     }
 
     static Process Start(string desktop, string exe, string args, string dir, bool console,
-        IntPtr? input = null)
+        IntPtr? input = null, bool startHidden = true)
     {
         var si = new StartupInfo {
             size = Marshal.SizeOf(typeof(StartupInfo)), desktop = @"WinSta0\" + desktop,
-            flags = UseShowWindow | ForceOffFeedback
+            flags = (startHidden ? UseShowWindow : 0u) | ForceOffFeedback
         };
         if (console) {
             si.flags |= UseStdHandles;
@@ -146,7 +146,9 @@ public static class DeskTwillTestDesktop
     public static Process StartLauncher(string desktop, string exe)
     {
         Verify(desktop);
-        return Start(desktop, exe, "", Path.GetDirectoryName(exe), false);
+        // Let the application restore its own normal/maximized state on the
+        // verified non-input desktop. All foreground probes still start hidden.
+        return Start(desktop, exe, "", Path.GetDirectoryName(exe), false, startHidden: false);
     }
 
     public static Process StartForegroundLauncher(string exe)

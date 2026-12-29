@@ -10,6 +10,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 #[derive(Default, Clone, Copy)]
 pub struct Options {
+    pub rate: crate::video::Rate,
     pub pointer: bool,
     pub clicks: bool,
     pub keys: bool,

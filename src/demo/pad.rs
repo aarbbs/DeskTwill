@@ -1,5 +1,7 @@
-//! The only keyboard target is an explicitly focused, non-editable DeskTwill pad.
-//! No hooks, translation, system key queries, raw input devices or event queue.
+//! Ordinary printable keys are accepted only on our explicitly focused pad.
+//! The separate shortcut display uses a restricted set of current key states.
+mod shortcuts;
+pub use shortcuts::Shortcuts;
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
@@ -99,6 +101,18 @@ struct Chord {
     epoch: u64,
 }
 impl Chord {
+    fn snapshot(&mut self) -> Keys {
+        let elapsed = self.release.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        if elapsed >= 480 {
+            self.caps.clear();
+            self.release = None
+        }
+        Keys {
+            caps: self.caps.clone(),
+            fade: ((480. - elapsed as f32) / 220.).clamp(0., 1.),
+        }
+    }
+
     fn key(&mut self, name: &'static str, down: bool) {
         if !down {
             if let Some(c) = self.caps.iter_mut().find(|c| c.name == name && !c.up) {
@@ -135,7 +149,6 @@ pub struct Pad(Mutex<Chord>);
 pub struct Keys {
     pub caps: Vec<Cap>,
     pub fade: f32,
-    pub epoch: u64,
 }
 impl Pad {
     pub fn clear(&self) {
@@ -172,16 +185,7 @@ impl Pad {
             self.clear();
             return Keys::default();
         }
-        let elapsed = s.release.map(|t| t.elapsed().as_millis()).unwrap_or(0);
-        if elapsed >= 480 {
-            s.caps.clear();
-            s.release = None
-        }
-        Keys {
-            caps: s.caps.clone(),
-            fade: ((480. - elapsed as f32) / 220.).clamp(0., 1.),
-            epoch: s.epoch,
-        }
+        s.snapshot()
     }
     pub fn activate(self: &Arc<Self>, h: HWND) -> bool {
         self.clear();
@@ -252,7 +256,6 @@ pub fn synthetic_chord() -> Keys {
     Keys {
         caps: state.caps,
         fade: 1.,
-        epoch: 0,
     }
 }
 unsafe extern "system" fn target(

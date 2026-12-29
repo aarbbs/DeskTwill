@@ -28,6 +28,8 @@ impl Drop for Playback {
 impl Recording {
     pub fn decode(&self, start: u32, play: bool, sound: bool) -> Result<Playback> {
         let start = start.min(self.frames - 1);
+        let fps = f64::from(self.rate.fps());
+        let audio_start = self.rate.audio_offset(start);
         let (w, h) = self.size;
         let scale = (1440. / w as f32).min(900. / h as f32).min(1.);
         let (width, height) = (
@@ -35,13 +37,13 @@ impl Recording {
             (h as f32 * scale).round().max(1.) as u32,
         );
         let count = if play { self.frames - start } else { 1 };
-        let mut child = Command::new(encoder_path()?)
+        let mut child = Command::new(self.ffmpeg())
             .args([
                 "-nostdin",
                 "-v",
                 "error",
                 "-ss",
-                &format!("{:.6}", start as f64 / FPS as f64),
+                &format!("{:.6}", start as f64 / fps),
                 "-i",
             ])
             .arg(&self.path)
@@ -84,14 +86,14 @@ impl Recording {
                 .name("DeskTwill preview".into())
                 .spawn(move || {
                     let mut clock = None;
-                    let mut speaker = pcm.and_then(|f| sound_out::Speaker::open(f, start));
+                    let mut speaker = pcm.and_then(|f| sound_out::Speaker::open(f, audio_start));
                     for i in 0..count {
                         let mut bytes = vec![0; width as usize * height as usize * 4];
                         if stdout.read_exact(&mut bytes).is_err() || tx.is_closed() {
                             break;
                         }
                         let epoch = *clock.get_or_insert_with(Instant::now);
-                        let due = Duration::from_secs_f64(i as f64 / FPS as f64);
+                        let due = Duration::from_secs_f64(i as f64 / fps);
                         thread::sleep(due.saturating_sub(epoch.elapsed()));
                         if tx.is_closed() {
                             break;
@@ -114,7 +116,7 @@ impl Recording {
                         }
                     }
                     if play {
-                        thread::sleep(Duration::from_secs_f64(1. / FPS as f64));
+                        thread::sleep(Duration::from_secs_f64(1. / fps));
                     }
                 })?,
         );
@@ -127,7 +129,7 @@ impl Recording {
 mod sound_out {
     pub struct Speaker;
     impl Speaker {
-        pub fn open(_: std::fs::File, _: u32) -> Option<Self> {
+        pub fn open(_: std::fs::File, _: u64) -> Option<Self> {
             None
         }
         pub fn pump(&mut self) -> bool {
@@ -138,7 +140,7 @@ mod sound_out {
 
 #[cfg(not(test))]
 mod sound_out {
-    use crate::{mic::RATE, video::FPS};
+    use crate::mic::RATE;
     use std::{
         cell::UnsafeCell,
         fs::File,
@@ -162,9 +164,8 @@ mod sound_out {
         end: bool,
     }
     impl Speaker {
-        pub fn open(mut file: File, frame: u32) -> Option<Self> {
-            file.seek(SeekFrom::Start(frame as u64 * RATE as u64 * 2 / FPS as u64))
-                .ok()?;
+        pub fn open(mut file: File, audio_start: u64) -> Option<Self> {
+            file.seek(SeekFrom::Start(audio_start)).ok()?;
             let fmt = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 1,

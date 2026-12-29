@@ -844,12 +844,12 @@ mod tests {
     fn restricted_session_keeps_footage() {
         use crate::{
             mic::{Controls, PAUSE, RUN, STOP},
-            video::{Encoder, encoder_path},
+            video::Encoder,
         };
         use std::{os::windows::process::CommandExt, process::Command};
         let area = Rect::new(64, 80, 384, 260);
         let mut guard = Guard::default();
-        let mut enc = Encoder::start(320, 180).unwrap();
+        let mut enc = Encoder::start(320, 180, Default::default()).unwrap();
         let mut checks = Vec::new();
         let ctrl = Controls::default();
         ctrl.start_clock();
@@ -962,7 +962,7 @@ mod tests {
         if cfg!(feature = "visual-tests") {
             rec.save(".local/previews/protection.mp4".as_ref()).unwrap()
         }
-        let decoded = Command::new(encoder_path().unwrap())
+        let decoded = Command::new(rec.ffmpeg())
             .args(["-v", "error", "-i"])
             .arg(path)
             .args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])

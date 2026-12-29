@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{annotation::text::Buffer, clipboard, native, store::Clip};
 use gpui::{
-    Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, HighlightStyle,
-    HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Along, Axis, Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle,
+    HighlightStyle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollHandle, Window, canvas, div, fill, point, prelude::*, px,
+    rgb,
 };
 pub(super) use layout::FieldLayout;
 use std::{cell::Cell, rc::Rc};
@@ -55,31 +56,40 @@ impl Thumb {
 impl Scrollbar {
     // A sibling of the viewport so neither the thumb nor its hitbox moves with the text.
     pub fn render(&self, scroll: ScrollHandle, p: &'static Palette) -> impl IntoElement {
+        self.render_axis(scroll, p, Axis::Vertical)
+    }
+
+    pub fn render_axis(
+        &self,
+        scroll: ScrollHandle,
+        p: &'static Palette,
+        axis: Axis,
+    ) -> impl IntoElement {
         let grab = self.grab.clone();
         canvas(
             move |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hit, w, _| {
                 let Some(thumb) = Thumb::new(
-                    scroll.bounds().size.height,
-                    bounds.size.height,
-                    scroll.max_offset().y,
-                    scroll.offset().y,
+                    scroll.bounds().size.along(axis),
+                    bounds.size.along(axis),
+                    scroll.max_offset().along(axis),
+                    scroll.offset().along(axis),
                 ) else {
                     grab.set(None);
                     return;
                 };
-                let x = bounds.left() + px(3.);
-                let y = bounds.top();
-                w.paint_quad(
-                    fill(
-                        Bounds::new(point(x, y), size(px(6.), bounds.size.height)),
-                        rgb(p.stage),
-                    )
-                    .corner_radii(px(3.)),
+                let origin = bounds.origin.along(axis);
+                let track = Bounds::new(
+                    bounds.origin.apply_along(axis.invert(), |v| v + px(3.)),
+                    bounds.size.apply_along(axis.invert(), |_| px(6.)),
                 );
+                w.paint_quad(fill(track, rgb(p.stage)).corner_radii(px(3.)));
                 w.paint_quad(
                     fill(
-                        Bounds::new(point(x, y + thumb.top), size(px(6.), thumb.height)),
+                        Bounds::new(
+                            track.origin.apply_along(axis, |v| v + thumb.top),
+                            track.size.apply_along(axis, |_| thumb.height),
+                        ),
                         rgb(if grab.get().is_some() {
                             p.accent
                         } else {
@@ -89,12 +99,14 @@ impl Scrollbar {
                     .corner_radii(px(3.)),
                 );
                 w.set_cursor_style(gpui::CursorStyle::PointingHand, &hit);
-                let set = move |top| scroll.set_offset(point(scroll.offset().x, thumb.offset(top)));
+                let set = move |top| {
+                    scroll.set_offset(scroll.offset().apply_along(axis, |_| thumb.offset(top)))
+                };
                 let start = grab.clone();
                 let jump = set.clone();
                 w.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
                     if phase.bubble() && e.button == MouseButton::Left && hit.is_hovered(w) {
-                        let pos = e.position.y - y;
+                        let pos = e.position.along(axis) - origin;
                         let anchor = if (thumb.top..=thumb.top + thumb.height).contains(&pos) {
                             pos - thumb.top
                         } else {
@@ -112,7 +124,7 @@ impl Scrollbar {
                         && let Some(anchor) = drag.get()
                     {
                         if e.dragging() {
-                            set(e.position.y - y - anchor);
+                            set(e.position.along(axis) - origin - anchor);
                             cx.stop_propagation();
                         } else {
                             drag.set(None);
@@ -129,10 +141,11 @@ impl Scrollbar {
             },
         )
         .absolute()
-        .right_0()
-        .top_0()
-        .w(px(12.))
-        .h_full()
+        .when_else(
+            axis == Axis::Vertical,
+            |s| s.right_0().top_0().w(px(12.)).h_full(),
+            |s| s.left_0().bottom_0().h(px(12.)).w_full(),
+        )
     }
 }
 

@@ -54,7 +54,7 @@ impl Overlay {
                     self.snap.scene.monitor(self.anchor),
                     m,
                     self.studio.at,
-                    self.studio.open,
+                    self.studio.height(self.recording.keys),
                 );
                 (bx, y, w, y + h)
             } else {
@@ -149,16 +149,11 @@ impl Overlay {
                     .id(("mode", mode as usize))
                     .aria_label(text)
                     .aria_selected(active)
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            Tip(match mode {
-                                Mode::Shot => "截图与标注 · F1　重试 · F5",
-                                Mode::Scroll => "滚动截图 · F2",
-                                Mode::Video => "录制选区 · F3",
-                                Mode::Ocr => "本机提取文字 · F4",
-                            })
-                        })
-                        .into()
+                    .aria_keyshortcuts(match mode {
+                        Mode::Shot => "F1",
+                        Mode::Scroll => "F2",
+                        Mode::Video => "F3",
+                        Mode::Ocr => "F4",
                     })
                     .w(px(width * k))
                     .h(px(32.))
@@ -247,7 +242,7 @@ impl Overlay {
         if ocr {
             row = row.child(
                 button(self.language.label())
-                    .tooltip(|_, cx| cx.new(|_| Tip("切换识别语言")).into())
+                    .aria_description("切换识别语言")
                     .button(if self.busy { p.disabled } else { p.secondary })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.busy {

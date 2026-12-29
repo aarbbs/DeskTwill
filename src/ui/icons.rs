@@ -16,6 +16,8 @@ pub enum Icon {
     Roll,
     Film,
     Mic,
+    Slash,
+    Click,
     Tune,
     Scan,
     Grip,
@@ -26,6 +28,8 @@ pub enum Icon {
     Save,
     Close,
     Minimize,
+    Maximize,
+    Restore,
     Move,
     Keys,
     Shield,
@@ -80,6 +84,10 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         Icon::Film => {
             "M4 5H15Q17 5 17 7V17Q17 19 15 19H4Q2 19 2 17V7Q2 5 4 5ZM17 10L22 7V17L17 14M6 9H9"
         }
+        Icon::Slash => "M3 3L21 21",
+        Icon::Click => {
+            "M9 3V6M3 9H6M4 4L6 6M13 6L15 4M4 15L6 13M9 9L21 13L16 15L20 19L18 21L14 17L13 21Z"
+        }
         Icon::Mic => "M9 6A3 3 0 0 1 15 6V12A3 3 0 0 1 9 12ZM5 11A7 7 0 0 0 19 11M12 18V21M9 21H15",
         Icon::Tune => {
             "M3 7H7M11 7H21M3 17H13M17 17H21M7 7A2 2 0 1 0 11 7A2 2 0 1 0 7 7M13 17A2 2 0 1 0 17 17A2 2 0 1 0 13 17"
@@ -105,6 +113,8 @@ pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
         }
         Icon::Close => "M5 5L19 19 M19 5L5 19",
         Icon::Minimize => "M4 12H20",
+        Icon::Maximize => "M5 5H19V19H5Z",
+        Icon::Restore => "M4 8H16V20H4Z M8 8V4H20V16H16",
         Icon::Move => {
             "M3 8V4H7 M10 4H13 M16 4H20V8 M3 11V14 M3 17V20H7 M10 20H12 M20 11V12 M13 13L16 22L18 18L22 16Z"
         }

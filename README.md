@@ -24,7 +24,9 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 | 设置 | `Ctrl+,` |
 | 快捷键速查 | 截图页 `?` |
 
-主窗口首选 880 × 580 逻辑像素，工作区较小时自动限幅，内容可滚动。点击底栏左侧版本号可离线查看[本版本更新](docs/screenshots/release-notes.png)。底栏还显示插件启用数量、剪贴板记录状态和更新通道。点击左下角「设置」进入设置页，在「常规」中切换[深色主题](docs/screenshots/launcher-dark.png)。点击左侧导航切换页面。在设置页可按 `Esc` 或 `Alt+←` 返回原页面。
+主窗口首次打开时根据主屏工作区和 Windows 缩放比例居中显示。可拖动边框调整大小，或用右上角按钮最大化、还原。下次启动会恢复上次的位置、大小和最大化状态。原显示器断开时会回到主屏。
+
+点击底栏左侧版本号可离线查看[本版本更新](docs/screenshots/release-notes.png)。底栏还显示插件启用数量、剪贴板记录状态和更新通道。点击左下角「设置」进入设置页，在「常规」中切换[深色主题](docs/screenshots/launcher-dark.png)。点击左侧导航切换页面。在设置页可按 `Esc` 或 `Alt+←` 返回原页面。
 
 [首页](docs/screenshots/launcher-light.png)以小卡片显示全部已启用的插件，键帽旁标明「全局」或「应用内」。点击搜索框或按 `Ctrl+F` 后可按名称或用途[搜索](docs/screenshots/home-search.png)。左侧「截图」集中提供截图、长图、录屏和提取文字。侧栏显示前 4 个未隐藏的插件。在[设置 → 侧栏](docs/screenshots/settings-sidebar.png)拖动手柄或点击箭头排序，拖动时越靠近列表上下边缘，滚动越快。各插件的快捷键和偏好在插件页右上角「插件设置」中调整。
 
@@ -40,14 +42,20 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 
 > 常规检查直接在当前桌面运行，无可见测试窗口。成品启动和自绘色卡在首次显示前定位到主屏工作区左上角，距左、上边缘各 8 个物理像素，宽高均控制在工作区的 40% 以内，不抢焦点。全程避开屏幕中间区域。详见[项目开发规则](AGENTS.md)。
 
-项目使用 Rust 1.101.0、Cargo 1.101.0、GPUI 0.3.0 和 gpui_platform 0.3.0，工具链及依赖由 `rust-toolchain.toml` 和 `Cargo.lock` 固定。需要 rustup、MSVC x64 C++ 构建工具和 Windows SDK。首次构建需下载依赖。脚本将 Cargo、rustup 和临时文件放在项目内 `.local`，结束后恢复进程环境。
+项目使用 Rust 和 Cargo 1.101.0、rustup 1.29.4、GPUI 和 gpui_platform 0.3.0。需要 MSVC x64 C++ 构建工具和 Windows SDK。脚本在项目目录准备 rustup，不修改系统安装。录屏使用内嵌的 FFmpeg 9.1，构建时校验下载包的 SHA-256，使用时无需安装或联网。详见[构建来源和分发说明](docs/ffmpeg.md)。首次构建需下载依赖。脚本将 Cargo、rustup 和临时文件放在项目内 `.local`，结束后恢复进程环境。
 
 ```powershell
+# 在线核对工具链与最新稳定版，更新和发布前运行
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-toolchains.ps1
+
 # 在项目根目录执行，按需选一项
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Check
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Smoke
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Previews
+
+# 在隔离桌面直接验证录屏工具条、暂停、音轨、键帽、回放和另存对话框
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -VideoPreview
 
 # 单独验证左上角的自绘色卡取帧
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Foreground
@@ -62,7 +70,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.p
 
 可选的 [gpui-mcp 接入说明](mcp/README.md) 包含 Codex 配置、控件操作和离屏预览方法。MCP 使用独立的 Cargo 工作区、锁文件和编译目录，正式版不需要安装 MCP。
 
-`-Check` 增加格式、严格 Clippy 和常规测试。`-Smoke` 还会打开真实 GPUI 测试窗口，运行 OCR 和视频编解码测试。`-Previews` 包含上述验证，并在 `.local/previews/` 生成合成样例，不会覆盖文档插图。交互测试坐标基于 96 DPI，需要已登录的 Windows 会话、中英文 OCR 语言包和本地 FFmpeg。全屏、全局快捷键和界面自动化（含 MCP）始终在后台桌面运行。
+`-Check` 增加格式、严格 Clippy 和常规测试。`-Smoke` 还会打开真实 GPUI 测试窗口，运行 OCR 和视频编解码测试。`-Previews` 包含上述验证，并在 `.local/previews/` 生成合成样例，不会覆盖文档插图。交互测试坐标基于 96 DPI，需要已登录的 Windows 会话、中英文 OCR 语言包。全屏、全局快捷键和界面自动化（含 MCP）始终在后台桌面运行。
 
 `-Smoke` 和 `-Previews` 会自动在左上角用 Windows.Graphics.Capture 检查自绘的 320×180 色卡，不读取桌面或其他应用。单独运行 `build.ps1 -Foreground` 只执行该项。原有的 `-Check -Foreground` 会在常规检查后追加色卡测试。
 

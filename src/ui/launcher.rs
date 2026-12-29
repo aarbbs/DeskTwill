@@ -14,7 +14,8 @@ use super::{
     icons::{Icon, icon},
     options::{Closing, Options},
     overlay::{Mode, Overlay, TOOLS},
-    theme::{ButtonStyle, Palette, Preference, Theme, Tip, palette},
+    placement::Placement,
+    theme::{ButtonStyle, HoverHelp, Palette, Preference, Theme, clipped_text, palette},
     title, ui_font, updates,
 };
 use crate::{
@@ -117,6 +118,10 @@ impl Launcher {
             while let Ok(cmd) = commands.recv().await {
                 if view
                     .update_in(cx, |app, w, cx| {
+                        if matches!(cmd, desktop::Action::RememberPlacement) {
+                            app.remember_placement(w, cx);
+                            return;
+                        }
                         if app.busy {
                             return;
                         }
@@ -124,13 +129,14 @@ impl Launcher {
                             if !matches!(app.update, updates::State::Installing)
                                 && app.save_before_close(cx)
                             {
+                                app.remember_placement(w, cx);
                                 cx.quit()
                             } else {
-                                desktop::show(native::hwnd(w))
+                                app.tray.restore(w)
                             }
                             return;
                         }
-                        desktop::show(native::hwnd(w));
+                        app.tray.restore(w);
                         if matches!(cmd, desktop::Action::Show) {
                             app.track_version(cx);
                         }
@@ -196,9 +202,25 @@ impl Launcher {
         }
     }
 
+    fn remember_placement(&self, w: &Window, cx: &Context<Self>) {
+        if desktop::foreground_check() {
+            return;
+        }
+        let Some(maximized) = self.tray.maximized_if_visible() else {
+            return;
+        };
+        if let Ok(db) = self.library.database()
+            && let Some(placement) = Placement::capture(w, maximized, cx)
+            && Placement::load(db).as_ref() != Some(&placement)
+            && let Err(error) = placement.save(db)
+        {
+            eprintln!("无法保存主窗口位置和大小：{error}");
+        }
+    }
+
     pub(super) fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.prompt.is_some() {
-            self.tray.restore();
+            self.tray.restore(window);
             self.reveal_welcome(window, cx);
             return;
         }
@@ -305,13 +327,7 @@ impl Launcher {
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        let packages = &self.market.depot.installed;
-        let installed = self.prefs.plugins.len() + packages.len();
-        let enabled = plugins::active(&self.prefs).count()
-            + packages
-                .values()
-                .filter(|(m, on)| *on && m.api == packages::API)
-                .count();
+        let (enabled, installed) = self.market.plugin_counts(&self.prefs);
         let clips = plugins::CLIPS.enabled(&self.prefs);
         let recording = clips && self.library.recording;
         let update = match &self.update {
@@ -403,8 +419,13 @@ impl Launcher {
             )
     }
 
-    fn header(&self, cx: &Context<Self>) -> Div {
+    fn header(&self, window: &Window, height: f32, cx: &Context<Self>) -> Div {
         let p = palette(cx);
+        let (glyph, label) = if window.is_maximized() {
+            (Icon::Restore, "还原")
+        } else {
+            (Icon::Maximize, "最大化")
+        };
         let control = |glyph, name: &'static str, close| {
             div()
                 .id(name)
@@ -415,13 +436,12 @@ impl Launcher {
                 .size(px(34.))
                 .rounded(px(CONTROL_RADIUS))
                 .button(if close { p.dismiss } else { p.quiet })
-                .tooltip(move |_, cx| cx.new(|_| Tip(name)).into())
                 .child(icon(glyph, 17., p.muted))
         };
         div()
             .flex()
             .items_center()
-            .h(px(60.))
+            .h(px(height))
             .flex_none()
             .border_b_1()
             .border_color(rgb(p.line))
@@ -453,6 +473,7 @@ impl Launcher {
                     }),
             )
             .child(control(Icon::Minimize, "最小化", false).on_click(|_, w, _| w.minimize_window()))
+            .child(control(glyph, label, false).on_click(|_, w, _| native::toggle_maximize(w)))
             .child(
                 control(Icon::Close, "关闭", true)
                     .on_click(cx.listener(|this, _, w, cx| this.request_close(w, cx))),
@@ -639,7 +660,7 @@ impl Launcher {
         }
         for (i, (mode, glyph, label, tip)) in [
             (Mode::Scroll, Icon::Roll, "滚动长图", "自动或手动滚动拼接"),
-            (Mode::Video, Icon::Film, "录屏", "录制选区并保存为 MP4"),
+            (Mode::Video, Icon::Film, "录屏", "录制选区并导出视频"),
             (Mode::Ocr, Icon::Scan, "提取文字", "在本机识别选区文字"),
         ]
         .into_iter()
@@ -785,7 +806,6 @@ impl Launcher {
                     .border_1()
                     .border_color(rgb(p.line))
                     .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
-                    .tooltip(|_, cx| cx.new(|_| Tip("显示或隐藏快捷键 · ?")).into())
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_guide(w, cx)))
                     .child(icon(icon_id, 18., p.muted))
                     .child(name)
@@ -819,7 +839,6 @@ fn back_button(id: &'static str, label: &'static str, p: &Palette) -> gpui::Stat
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
         .child(icon(Icon::Back, 20., p.text))
 }
 
@@ -946,28 +965,8 @@ fn shortcut_guide(p: &Palette) -> Div {
         .child(tools)
 }
 
-struct RailTip {
-    inset: gpui::Pixels,
-    content: gpui::Entity<Tip<String>>,
-}
-
-impl Render for RailTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pl(self.inset).child(self.content.clone())
-    }
-}
-
-fn rail_tip(text: &str, w: &Window, cx: &mut gpui::App) -> gpui::AnyView {
-    // GPUI anchors tips at the cursor. Keep the menu and its neighbours visible.
-    cx.new(|cx| RailTip {
-        inset: px(RAIL_WIDTH + 6.) - w.mouse_position().x,
-        content: cx.new(|_| Tip(text.to_owned())),
-    })
-    .into()
-}
-
 impl Launcher {
-    fn rail(&self, cx: &Context<Self>) -> Div {
+    fn rail(&self, height: f32, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let shortcuts = self
             .entries()
@@ -976,6 +975,9 @@ impl Launcher {
             .take(navigation::SLOTS)
             .collect::<Vec<_>>();
 
+        let count = (shortcuts.len() + 3) as f32;
+        let row_height = ((height - 20.) / count - 4.).floor().clamp(28., 60.);
+        let show_icons = row_height >= 44.;
         let overflow = !shortcuts.iter().any(|e| e.selected(&self.library));
         let item = |id: &str, title: &str, glyph, selected, slot: usize, suffix: Option<&str>| {
             let fg = if selected { p.accent } else { p.muted };
@@ -990,7 +992,7 @@ impl Launcher {
                 .flex_none()
                 .flex_col()
                 .w_full()
-                .h(px(60.))
+                .h(px(row_height))
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
@@ -1001,23 +1003,25 @@ impl Launcher {
                 .hover(|s| s.bg(tint.opacity(if selected { 0.1 } else { 0.05 })))
                 .active(|s| s.bg(tint.opacity(if selected { 0.14 } else { 0.09 })))
                 .focus_visible(|s| s.border_color(rgb(p.accent)))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(2.))
-                        .items_center()
-                        .child(icon(glyph, 20., fg))
-                        .when_some(suffix, |s, v| {
-                            s.child(
-                                div()
-                                    .max_w(px(42.))
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(fg))
-                                    .child(v.to_owned()),
-                            )
-                        }),
-                )
+                .when(show_icons, |s| {
+                    s.child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .child(icon(glyph, 20., fg))
+                            .when_some(suffix, |s, v| {
+                                s.child(
+                                    div()
+                                        .max_w(px(42.))
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(fg))
+                                        .child(v.to_owned()),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .w(px(60.))
@@ -1026,7 +1030,13 @@ impl Launcher {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(rgb(fg))
-                        .child(title.to_owned()),
+                        .child(clipped_text(
+                            "rail-title",
+                            match (show_icons, suffix) {
+                                (false, Some(number)) => format!("{title} {number}"),
+                                _ => title.to_owned(),
+                            },
+                        )),
                 )
         };
         let nav = |title: &'static str, glyph, section, index| {
@@ -1069,8 +1079,6 @@ impl Launcher {
             } else {
                 &entry.title
             };
-            let hint =
-                (label != entry.title || label.chars().count() > 4).then(|| label.to_owned());
             let suffix = entry.number.map(|n| format!("#{n}"));
             let accessible = navigation::display_name(label, entry.number);
             rail = rail.child(
@@ -1083,9 +1091,6 @@ impl Launcher {
                     suffix.as_deref(),
                 )
                 .aria_label(accessible)
-                .when_some(hint, |s, hint| {
-                    s.tooltip(move |w, cx| rail_tip(&hint, w, cx))
-                })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.open_entry(&entry.id, Section::Home, w, cx)
                 })),
@@ -1120,7 +1125,6 @@ impl Launcher {
                 )
                 .aria_label("设置")
                 .aria_keyshortcuts("Control+,")
-                .tooltip(|w, cx| rail_tip("设置 · Ctrl + ,", w, cx))
                 .on_click(cx.listener(|this, _, w, cx| this.open_settings(w, cx))),
             )
     }
@@ -1129,29 +1133,9 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let resume = self.retry.is_some();
-        // Preserve editor and dialog widths on small work areas.
         let viewport = window.viewport_size();
-        let width = viewport.width.max(px(super::MAIN_WIDTH as f32));
-        let height = viewport.height.max(px(super::MAIN_HEIGHT as f32));
-        let scroll = self.library.workspace_scroll.clone();
-        let bar = self.library.workspace_bar.clone();
-        let frame = move |content: Div| {
-            div()
-                .relative()
-                .size_full()
-                .child(
-                    div()
-                        .id("workspace")
-                        .size_full()
-                        .track_scroll(&scroll)
-                        .overflow_scroll()
-                        .child(content),
-                )
-                .when(height > viewport.height, |s| s.child(bar.render(scroll, p)))
-        };
         let root = div()
-            .w(width)
-            .h(height)
+            .size_full()
             .flex_none()
             .flex()
             .flex_col()
@@ -1171,6 +1155,12 @@ impl Render for Launcher {
                 #[cfg(all(test, feature = "visual-tests"))]
                 if e.keystroke.key == "f10" {
                     let path = match cx.global::<Theme>().preference {
+                        _ if w.viewport_size().width < px(810.) => {
+                            ".local/previews/launcher-compact.png"
+                        }
+                        _ if w.viewport_size().width > px(1100.) => {
+                            ".local/previews/launcher-wide.png"
+                        }
                         _ if matches!(this.prompt, Some(Prompt::Welcome { .. })) => {
                             ".local/previews/welcome.png"
                         }
@@ -1240,10 +1230,7 @@ impl Render for Launcher {
                     let frame = w.render_to_image().unwrap();
                     let [r, g, b, _] = frame.get_pixel(8, 8).0;
                     frame.save(path).unwrap();
-                    assert_eq!(
-                        frame.width() * super::MAIN_HEIGHT,
-                        frame.height() * super::MAIN_WIDTH
-                    );
+                    super::smoke::assert_frame_size(w, &frame);
                     let shaded = matches!(
                         this.prompt,
                         Some(Prompt::Close { .. } | Prompt::Confirm | Prompt::Changes)
@@ -1315,33 +1302,80 @@ impl Render for Launcher {
                     _ => {}
                 }
             }));
-        let root = root.relative().child(self.header(cx));
-        let shell = div().flex().flex_1().min_h_0().child(self.rail(cx));
-        let shell = if self.settings.visible {
+        // Keep window controls and navigation reachable. Only the active page
+        // needs overflow when the work area is smaller than its usable layout.
+        let header = if viewport.height < px(550.) { 48. } else { 60. };
+        let available_width = f32::from(viewport.width) - RAIL_WIDTH;
+        let available_height = f32::from(viewport.height) - header - STATUS_HEIGHT;
+        let home = !self.settings.visible && self.library.section == Section::Home;
+        let capture = !self.settings.visible && self.library.section == Section::Capture;
+        let width = available_width.max(if home {
+            520.
+        } else {
+            super::MIN_WIDTH - RAIL_WIDTH
+        });
+        let height = available_height.max(if home {
+            232.
+        } else if capture && self.guide {
+            488.
+        } else if capture {
+            436.
+        } else {
+            320.
+        });
+        let root = root.relative().child(self.header(window, header, cx));
+        let page = if self.settings.visible {
             self.tick_sidebar(window, cx);
             let proxy = self.settings.settings_input(&self.focus, cx);
-            shell.child(self.settings.panel(self, proxy, cx))
-        } else if self.library.section == Section::Home {
-            shell.child(self.home_panel(cx))
+            self.settings.panel(self, proxy, cx)
+        } else if home {
+            self.home_panel(width, cx)
         } else if self.library.section == Section::Market {
-            shell.child(self.market_panel(cx))
+            self.market_panel(cx)
         } else if self.library.section == Section::Tool {
-            shell.child(self.tool_panel(cx))
+            self.tool_panel(cx)
         } else if self.library.section.is_library() {
-            shell.child(self.library_panel(gpui::size(width, height - px(STATUS_HEIGHT)), cx))
+            self.library_panel(gpui::size(px(width), px(height)), cx)
         } else {
-            shell.child(
-                self.plugin_frame(plugins::CAPTURE.title, plugins::CAPTURE.version, div(), cx)
-                    .when_else(
-                        self.guide,
-                        |s| s.child(shortcut_guide(p)),
-                        |s| s.child(self.capture_button(cx)).child(self.modes(cx)),
-                    )
-                    .child(self.footer(cx)),
-            )
+            self.plugin_frame(plugins::CAPTURE.title, plugins::CAPTURE.version, div(), cx)
+                .when_else(
+                    self.guide,
+                    |s| s.child(shortcut_guide(p)),
+                    |s| s.child(self.capture_button(cx)).child(self.modes(cx)),
+                )
+                .child(self.footer(cx))
         };
+        let scroll = &self.library.workspace_scroll;
+        let workspace = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .id("workspace")
+                    .size_full()
+                    .track_scroll(scroll)
+                    .overflow_scroll()
+                    .child(div().flex().w(px(width)).h(px(height)).child(page)),
+            )
+            .when(height > available_height, |s| {
+                s.child(self.library.workspace_bar.render(scroll.clone(), p))
+            })
+            .when(width > available_width, |s| {
+                s.child(self.library.workspace_horizontal_bar.render_axis(
+                    scroll.clone(),
+                    p,
+                    gpui::Axis::Horizontal,
+                ))
+            });
+        let shell = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.rail(available_height, cx))
+            .child(workspace);
         let root = root.child(shell).child(self.status_bar(cx));
-        let content = if let Some(prompt) = self.prompt {
+        if let Some(prompt) = self.prompt {
             let backdrop = div().absolute().top_0().left_0().size_full().occlude();
             #[cfg(test)]
             if matches!(prompt, Prompt::Welcome { .. }) {
@@ -1349,19 +1383,18 @@ impl Render for Launcher {
             }
             // Keep the actual view mounted. No input may reach it while a prompt is up.
             if matches!(prompt, Prompt::Welcome { .. }) && !self.welcome_visible {
-                return frame(root.child(backdrop));
+                return root.child(backdrop);
             }
             root.child(
                 backdrop
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .id("dialog-viewport")
+                    .overflow_scroll()
                     .bg(rgba(0x10152e66))
-                    .child(self.prompt_view(prompt, cx)),
+                    .child(self.prompt_view(prompt, cx).flex_none().m_auto()),
             )
         } else {
             root
-        };
-        frame(content)
+        }
     }
 }

@@ -1,6 +1,5 @@
 use super::*;
 use crate::annotation::{BLOCKS, FONT_SIZES, MosaicMode, PALETTE, STROKES};
-use std::time::Duration;
 
 // Shared by the shortcut guide, key router and annotation bar.
 pub(in crate::ui) const TOOLS: [(Tool, Icon, &str, &str, &str); 6] = [
@@ -261,8 +260,10 @@ impl Overlay {
                     .when(active && enabled, |s| {
                         s.border_1().border_color(rgb(p.accent))
                     })
-                    .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
-                    .tooltip_show_delay(Duration::from_millis(350))
+                    .when(
+                        enabled && !primary && !matches!(control, Control::Output(Action::Cancel)),
+                        |s| s.help_tip(tip),
+                    )
                     .when(enabled, |s| {
                         s.on_click(cx.listener(move |this, _, w, cx| this.operate(control, w, cx)))
                     })
@@ -366,7 +367,8 @@ impl Overlay {
                     .button(if active { p.selected } else { p.quiet })
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(label)
-                    .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
+                    .aria_description(tip)
+                    .when(mode != MosaicMode::Solid, |s| s.help_tip(tip))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.operate(Control::Mosaic(mode), w, cx)
                     })),
@@ -402,7 +404,6 @@ impl Overlay {
                         .when(color == current, |s| {
                             s.border_2().border_color(rgb(p.accent))
                         })
-                        .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.operate(Control::Color(color), w, cx)
                         }))
@@ -490,7 +491,7 @@ impl Overlay {
                     .button(p.primary)
                     .rounded(px(6.))
                     .child("提交")
-                    .tooltip(|_, cx| cx.new(|_| Tip("提交文字  Ctrl + Enter")).into())
+                    .aria_keyshortcuts("Control+Enter")
                     .on_click(cx.listener(|this, _, w, cx| this.operate(Control::Finish, w, cx))),
             );
         }

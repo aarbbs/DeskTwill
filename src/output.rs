@@ -144,11 +144,12 @@ fn publish_block(owner: HWND, block: Block, format: u32, replay: bool) -> Result
 }
 
 pub fn save_path(owner: HWND) -> Result<Option<PathBuf>> {
-    choose_path(owner, false)
+    choose_path(owner, None)
 }
 
-pub fn choose_path(owner: HWND, video: bool) -> Result<Option<PathBuf>> {
-    let ext = if video { "mp4" } else { "png" };
+pub fn choose_path(owner: HWND, format: Option<crate::video::Format>) -> Result<Option<PathBuf>> {
+    use crate::video::Format;
+    let ext = format.map_or("png", Format::extension);
     let mut path = vec![0u16; 32768];
     let name = format!(
         "DeskTwill-{}.{ext}",
@@ -162,20 +163,26 @@ pub fn choose_path(owner: HWND, video: bool) -> Result<Option<PathBuf>> {
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrTitle: if video {
+        lpstrTitle: if format.is_some() {
             w!("保存录屏")
         } else {
             w!("另存截图")
         },
-        lpstrFilter: if video {
-            w!("MP4 视频 (*.mp4)\0*.mp4\0")
-        } else {
-            w!("PNG 图片 (*.png)\0*.png\0")
+        lpstrFilter: match format {
+            Some(Format::Mp4) => w!("MP4 视频 (*.mp4)\0*.mp4\0"),
+            Some(Format::Mkv) => w!("MKV 视频 (*.mkv)\0*.mkv\0"),
+            Some(Format::Mov) => w!("MOV 视频 (*.mov)\0*.mov\0"),
+            None => w!("PNG 图片 (*.png)\0*.png\0"),
         },
         nFilterIndex: 1,
         lpstrFile: path.as_mut_ptr(),
         nMaxFile: path.len() as u32,
-        lpstrDefExt: if video { w!("mp4") } else { w!("png") },
+        lpstrDefExt: match format {
+            Some(Format::Mp4) => w!("mp4"),
+            Some(Format::Mkv) => w!("mkv"),
+            Some(Format::Mov) => w!("mov"),
+            None => w!("png"),
+        },
         Flags: OFN_OVERWRITEPROMPT
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR

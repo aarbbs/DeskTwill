@@ -191,7 +191,7 @@ impl Launcher {
         }
         if !hidden || !self.tray.hide() {
             if hidden {
-                desktop::show(native::hwnd(w))
+                self.tray.restore(w)
             }
             self.track_version(cx);
             self.reveal_welcome(w, cx);
@@ -573,10 +573,7 @@ impl Launcher {
         #[cfg(all(test, feature = "visual-tests"))]
         if key == "f10" {
             let frame = w.render_to_image().unwrap();
-            assert_eq!(
-                frame.width() * super::super::MAIN_HEIGHT,
-                frame.height() * super::super::MAIN_WIDTH
-            );
+            super::super::smoke::assert_frame_size(w, &frame);
             frame
                 .save(match self.settings.page {
                     Page::General => ".local/previews/settings.png",
