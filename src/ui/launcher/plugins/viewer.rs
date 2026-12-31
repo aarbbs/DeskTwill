@@ -1,4 +1,10 @@
+mod editor;
+mod session;
+mod tools;
+pub(in crate::ui::launcher) use session::Session;
 mod grid;
+use self::editor::Editor;
+pub(in crate::ui::launcher) use self::editor::Leave;
 use super::*;
 use crate::{
     ui::associations::IMAGES,
@@ -7,18 +13,18 @@ use crate::{
 use gpui::{ExternalPaths, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, img};
 use std::{path::PathBuf, sync::Arc};
 
-pub(in crate::ui::launcher) static VIEWER: Plugin = Plugin {
+pub(in crate::ui) static VIEWER: Plugin = Plugin {
     id: "viewer",
-    version: "1.1.0",
-    title: "图片查看器",
-    description: "浏览本机图片和动图，可设为 Windows 默认看图应用。",
+    version: "1.3.0",
+    title: "图片工具",
+    description: "在独立窗口看图、编辑，或转换图片格式。",
     change: Some(Change {
-        published: "2026-12-31",
-        summary: "大图按视口加载细节，滚轮围绕鼠标所在位置缩放。",
+        published: "2027-01-01",
+        summary: "切换工具时保留独立看图窗口。支持大图分条导出和四种图片格式转换。",
     }),
     icon: Icon::Picture,
     section: Section::Viewer,
-    enabled_by_default: false,
+    enabled_by_default: true,
     render: Launcher::viewer_panel,
     home_label: None,
     pages: &[],
@@ -30,6 +36,8 @@ pub(in crate::ui::launcher) static VIEWER: Plugin = Plugin {
 
 #[derive(Default)]
 pub(in crate::ui::launcher) struct Viewer {
+    editor: Option<Editor>,
+    conversion: tools::Conversion,
     decoder: Arc<Decoder>,
     cache: grid::Cache,
     partial: Option<Task<()>>,
@@ -51,7 +59,13 @@ pub(in crate::ui::launcher) struct Viewer {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Open,
+    Window,
+    Select,
+    Convert,
+    Output(crate::viewer::edit::Format),
+    Edit,
     Defaults,
+    SkipDefaults,
     Previous,
     Next,
     Smaller,
@@ -71,6 +85,7 @@ const MAX: f32 = 32.;
 
 impl Viewer {
     pub(in crate::ui::launcher) fn clear(&mut self, cx: &mut Context<Launcher>) {
+        self.end_edit(cx);
         self.cache.clear(cx);
         if let Some(pic) = self.picture.take() {
             cx.drop_image(pic.image, None);
@@ -80,7 +95,9 @@ impl Viewer {
 
     #[cfg(all(test, feature = "visual-tests"))]
     pub(in crate::ui::launcher) fn preview_path(&self) -> &'static str {
-        if self.picture.is_some() {
+        if self.editor.is_some() {
+            ".local/previews/viewer-edit.png"
+        } else if self.picture.is_some() {
             ".local/previews/viewer.png"
         } else {
             ".local/previews/viewer-empty.png"
@@ -126,14 +143,16 @@ impl Viewer {
     }
 
     fn can(&self, action: Op, busy: bool) -> bool {
-        if busy {
+        if busy || self.editor.is_some() {
             return false;
         }
         match action {
-            Op::Defaults => true,
+            Op::Window | Op::Select | Op::Defaults | Op::SkipDefaults => true,
+            Op::Output(f) => self.conversion.format != f,
+            Op::Convert => self.conversion.ready(),
             Op::Fullscreen => self.fullscreen || self.picture.is_some(),
             _ if self.task.is_some() && self.partial.is_none() => false,
-            Op::Rotate | Op::Previous | Op::Next if self.partial.is_some() => false,
+            Op::Edit | Op::Rotate | Op::Previous | Op::Next if self.partial.is_some() => false,
             Op::Open => true,
             Op::Previous | Op::Next => {
                 self.path.is_some()
@@ -150,6 +169,10 @@ impl Viewer {
             Op::Larger => self.ratio() < MAX,
             Op::Fit => self.zoom.is_some(),
             Op::Rotate => true,
+            Op::Edit => self
+                .picture
+                .as_ref()
+                .is_some_and(|p| p.image.frame_count() == 1),
             Op::Actual => self.zoom != Some(1.),
         }
     }
@@ -157,8 +180,17 @@ impl Viewer {
 
 impl Launcher {
     pub(in crate::ui) fn queue_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.incoming_image = Some(path);
-        cx.notify();
+        if !self.picture_window
+            && self.prompt.is_none()
+            && VIEWER.enabled(&self.prefs)
+            && !self.busy
+        {
+            // A launcher hidden in the tray may not receive a paint pass.
+            self.open_picture_window(Some(path), cx);
+        } else {
+            self.incoming_image = Some(path);
+            cx.notify();
+        }
     }
 
     // Keep the newest request while a capture, modal or another decode is active.
@@ -175,34 +207,67 @@ impl Launcher {
         {
             return;
         }
+        if self.guard_edit(Leave::Incoming, w, cx) {
+            return;
+        }
         let path = self.incoming_image.take().unwrap();
         if !VIEWER.enabled(&self.prefs) {
             self.library_command(Command::Go(Section::Market), w, cx);
             self.viewer_disabled();
             return;
         }
-        if self.library.section != Section::Viewer || self.settings.visible {
-            self.open_entry(&VIEWER, Section::Home, w, cx);
-        }
-        if self.library.section == Section::Viewer {
+        if self.picture_window {
             self.viewer.folder = None;
             self.load_image(path, cx);
+        } else {
+            self.open_picture_window(Some(path), cx);
+        }
+    }
+
+    pub(in crate::ui::launcher) fn dismiss_defaults(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.viewer_defaults_seen {
+            if self.picture_window {
+                self.prefs.viewer_defaults_seen = true;
+                desktop::pictures::seen(self.tray.handle());
+                cx.notify();
+                return;
+            }
+            let mut prefs = self.prefs.clone();
+            prefs.viewer_defaults_seen = true;
+            if let Err(e) = self.apply_options(prefs, cx) {
+                self.viewer.notice = Some(e.to_string());
+            } else if let Some(h) = self.pictures.window() {
+                desktop::pictures::dismiss(h);
+            }
         }
     }
 
     pub(in crate::ui::launcher) fn configure_viewer(&mut self, cx: &mut Context<Self>) {
-        if !VIEWER.enabled(&self.prefs) {
+        if !VIEWER.enabled(&self.prefs) || self.busy {
             return;
         }
-        self.viewer.notice = Some(match IMAGES.configure() {
-            Ok(()) => "在 Windows「默认应用」中搜索 DeskTwill，选择要关联的图片格式。".into(),
-            Err(e) => format!("无法打开默认应用设置。{e}"),
-        });
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { IMAGES.configure() }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                match result {
+                    Ok((count, detected)) => {
+                        let extra = if detected { "" } else { "未能检测可选解码器，仅登记内置格式。" };
+                        app.viewer.notice = Some(format!("{extra}已登记 {count} 种扩展名。在 Windows「默认应用」中找到 DeskTwill，逐项确认所有图片格式。"));
+                        app.dismiss_defaults(cx);
+                    }
+                    Err(e) => app.viewer.notice = Some(format!("无法设置默认看图应用。{e}")),
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
     fn load_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let v = &mut self.viewer;
+        v.end_edit(cx);
         v.cache.clear(cx);
         if let Some(old) = v.picture.take() {
             cx.drop_image(old.image, None);
@@ -320,16 +385,22 @@ impl Launcher {
         w.focus(&self.focus, cx);
         self.viewer.notice = None;
         match action {
-            Op::Open => {
+            Op::Window => self.open_picture_window(None, cx),
+            Op::Output(f) => self.viewer.conversion.format = f,
+            Op::Convert => self.convert_picture(w, cx),
+            Op::Open | Op::Select => {
                 // Keep the owner alive and defer other shell requests until the dialog closes.
                 self.busy = true;
                 let owner = native::hwnd(w);
                 cx.spawn(async move |this, cx| {
-                    let result = IMAGES.pick(owner).await;
+                    let result = IMAGES.pick(owner, None).await;
                     let _ = this.update(cx, |app, cx| {
                         app.busy = false;
                         if app.library.section == Section::Viewer && VIEWER.enabled(&app.prefs) {
                             match result {
+                                Ok(Some(path)) if action == Op::Select => {
+                                    app.select_conversion(path, cx)
+                                }
                                 Ok(Some(path)) => app.queue_image(path, cx),
                                 Ok(None) => {}
                                 Err(e) => app.viewer.notice = Some(e.to_string()),
@@ -341,6 +412,8 @@ impl Launcher {
                 .detach();
             }
             Op::Defaults => self.configure_viewer(cx),
+            Op::SkipDefaults => self.dismiss_defaults(cx),
+            Op::Edit => self.begin_edit(cx),
             Op::Fullscreen => w.toggle_fullscreen(),
             Op::Rotate => {
                 let Some(pic) = self.viewer.picture.clone() else {
@@ -394,9 +467,16 @@ impl Launcher {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.viewer.editor.is_some() {
+            return self.edit_key(e, w, cx);
+        }
         let m = e.keystroke.modifiers;
+        if !self.picture_window && !(m.control && e.keystroke.key == "o") {
+            return false;
+        }
         let op = match e.keystroke.key.as_str() {
             "o" if m.control => Op::Open,
+            "e" if m.control => Op::Edit,
             _ if m.control || m.alt || m.platform => return false,
             "escape" if w.is_fullscreen() => Op::Fullscreen,
             "f11" => Op::Fullscreen,
@@ -421,15 +501,29 @@ impl Launcher {
         size: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.viewer.editor.is_some() {
+            return self.edit_panel(size, cx);
+        }
         let p = palette(cx);
         const BAR: f32 = 48.;
+        const GUIDE: f32 = 64.;
+        let guide = !self.prefs.viewer_defaults_seen && !self.viewer.fullscreen;
+        if !self.picture_window {
+            return self.image_tools(plugin, size, cx);
+        }
         let v = &mut self.viewer;
         v.area = if v.fullscreen {
             [f32::from(size.width), f32::from(size.height) - BAR]
         } else {
             [
                 f32::from(size.width) - 2. * PAGE_INSET,
-                f32::from(size.height) - 16. - REGULAR - 14. - EDGE - BAR,
+                f32::from(size.height)
+                    - 16.
+                    - REGULAR
+                    - 14.
+                    - EDGE
+                    - BAR
+                    - if guide { GUIDE + 14. } else { 0. },
             ]
         };
         v.clamp_pan();
@@ -437,7 +531,7 @@ impl Launcher {
         let v = &self.viewer;
         let button = |action, id: &'static str, label: &'static str, glyph, show: bool| {
             let style = p.available(
-                if action == Op::Open {
+                if action == Op::Open || (guide && action == Op::Defaults) {
                     p.primary
                 } else {
                     p.quiet
@@ -464,16 +558,32 @@ impl Launcher {
                 .when_some(glyph, |s, icon_id| s.child(icon(icon_id, 17., style.fg)))
                 .when_else(show, |s| s.px(px(12.)).child(label), |s| s.help_tip(label))
         };
+        let edit = || {
+            let animated = v
+                .picture
+                .as_ref()
+                .is_some_and(|p| p.image.frame_count() > 1);
+            button(Op::Edit, "viewer-edit", "编辑图片", Some(Icon::Brush), true)
+                .aria_keyshortcuts("Control+E")
+                .help_tip(if animated {
+                    "动图仅支持查看，编辑需要静态图片"
+                } else {
+                    "编辑图片  Ctrl+E"
+                })
+        };
         let header = div()
             .flex()
             .gap(px(10.))
-            .child(button(
-                Op::Defaults,
-                "viewer-defaults",
-                "设置默认应用",
-                Some(Icon::Settings),
-                true,
-            ))
+            .when(v.picture.is_some(), |s| s.child(edit()))
+            .when(!guide, |s| {
+                s.child(button(
+                    Op::Defaults,
+                    "viewer-defaults",
+                    "设置默认应用",
+                    Some(Icon::Settings),
+                    true,
+                ))
+            })
             .child(
                 button(
                     Op::Open,
@@ -692,10 +802,11 @@ impl Launcher {
             .when(v.path.is_none(), |s| {
                 s.flex()
                     .justify_center()
-                    .child("仅在本机查看，不修改原文件")
+                    .child("编辑结果另存为副本，原图保持不变")
             })
             .when_some(v.picture.as_ref(), |s, pic| {
-                s.child(format!("{} × {} px", pic.width, pic.height))
+                s.when(v.fullscreen, |s| s.child(edit()))
+                    .child(format!("{} × {} px", pic.width, pic.height))
                     .child(div().mx(px(6.)).w(px(1.)).h(px(16.)).bg(rgb(p.line)))
                     .child(button(
                         Op::Smaller,
@@ -758,41 +869,42 @@ impl Launcher {
         } else {
             self.plugin_frame(plugin, header, cx)
         };
-        page.child(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .rounded(px(PANEL_RADIUS))
-                .overflow_hidden()
-                .child(stage)
-                .child(bar)
-                .when_some(
-                    v.notice
-                        .clone()
-                        .or_else(|| v.cache.error.clone())
-                        .or_else(|| {
-                            (v.partial.is_some() && v.picture.is_some())
-                                .then(|| "正在逐行载入大图…".to_string())
-                        }),
-                    |s, msg| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .top(px(10.))
-                                .left(px(12.))
-                                .right(px(12.))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded(px(CONTROL_RADIUS))
-                                .bg(rgb(p.panel))
-                                .text_size(px(13.))
-                                .child(msg),
-                        )
-                    },
-                ),
-        )
+        page.when(guide, |s| s.child(self.defaults_guide(cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(PANEL_RADIUS))
+                    .overflow_hidden()
+                    .child(stage)
+                    .child(bar)
+                    .when_some(
+                        v.notice
+                            .clone()
+                            .or_else(|| v.cache.error.clone())
+                            .or_else(|| {
+                                (v.partial.is_some() && v.picture.is_some())
+                                    .then(|| "正在逐行载入大图…".to_string())
+                            }),
+                        |s, msg| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .top(px(10.))
+                                    .left(px(12.))
+                                    .right(px(12.))
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .bg(rgb(p.panel))
+                                    .text_size(px(13.))
+                                    .child(msg),
+                            )
+                        },
+                    ),
+            )
     }
 }

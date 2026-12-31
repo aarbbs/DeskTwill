@@ -1,3 +1,4 @@
+mod countdown;
 mod editor;
 mod library;
 mod market;
@@ -23,7 +24,7 @@ use crate::{
 };
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Render, Task, Window, WindowControlArea,
-    WindowKind, WindowOptions, div, prelude::*, px, rgb, rgba, svg,
+    WindowKind, WindowOptions, div, prelude::*, px, rgb, rgba,
 };
 use library::{Command, Library};
 use prompts::Prompt;
@@ -56,6 +57,13 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CaptureStart {
+    Immediate(Mode),
+    Area,
+    Screen,
+}
+
 pub(super) struct Launcher {
     prefs: Options,
     tray: desktop::Tray,
@@ -78,9 +86,12 @@ pub(super) struct Launcher {
     failed: bool,
     retry: Option<Box<Retry>>,
     guide: bool,
+    shot_delay: u8,
     library: Library,
     market: market::Market,
     viewer: plugins::Viewer,
+    pictures: plugins::Session,
+    picture_window: bool,
     incoming_image: Option<std::path::PathBuf>,
     clear_message: Option<Task<()>>,
 }
@@ -123,6 +134,14 @@ impl Launcher {
             while let Ok(cmd) = commands.recv().await {
                 if view
                     .update_in(cx, |app, w, cx| {
+                        if let desktop::Action::Picture(event) = cmd {
+                            app.picture_event(event, w, cx);
+                            return;
+                        }
+                        if app.picture_window && matches!(cmd, desktop::Action::Show) {
+                            app.tray.restore(w);
+                            return;
+                        }
                         if matches!(cmd, desktop::Action::HidePrivate) {
                             app.library.conceal();
                             app.library.schedule_expiry(cx);
@@ -136,7 +155,11 @@ impl Launcher {
                         }
                         if let desktop::Action::Image(path) = cmd {
                             app.queue_image(path, cx);
-                            if !app.busy {
+                            if !app.busy
+                                && (app.picture_window
+                                    || app.prompt.is_some()
+                                    || !plugins::VIEWER.enabled(&app.prefs))
+                            {
                                 app.tray.restore(w);
                                 app.reveal_welcome(w, cx);
                             }
@@ -150,7 +173,7 @@ impl Launcher {
                                 && app.save_before_close(cx)
                             {
                                 app.remember_placement(w, cx);
-                                cx.quit()
+                                app.quit_with_pictures(cx)
                             } else {
                                 app.tray.restore(w)
                             }
@@ -183,9 +206,16 @@ impl Launcher {
             }
         })
         .detach();
-        let library = Library::new(data_dir, &prefs, cx);
+        let picture_window = desktop::pictures::active();
+        let library = if picture_window {
+            let mut library = Library::default();
+            library.section = Section::Viewer;
+            library
+        } else {
+            Library::new(data_dir, &prefs, cx)
+        };
         let checks = updates::Checks::load(library.database().ok(), &prefs.network);
-        let login = desktop::login();
+        let login = !picture_window && desktop::login();
         let prompt =
             (!prefs.onboarded || plugins::pending(&prefs).is_some()).then(|| Prompt::Welcome {
                 viewer: false,
@@ -216,16 +246,19 @@ impl Launcher {
             failed: false,
             retry: None,
             guide: false,
+            shot_delay: 0,
             library,
             market: market::Market::default(),
             viewer: Default::default(),
+            pictures: Default::default(),
+            picture_window,
             incoming_image: None,
             clear_message: None,
         }
     }
 
     fn remember_placement(&self, w: &Window, cx: &Context<Self>) {
-        if desktop::foreground_check() || w.is_fullscreen() {
+        if self.picture_window || desktop::foreground_check() || w.is_fullscreen() {
             return;
         }
         let Some(maximized) = self.tray.maximized_if_visible() else {
@@ -249,11 +282,16 @@ impl Launcher {
         if self.settings.listening.is_some() {
             return;
         }
-        self.start_mode(Mode::Shot, window, cx)
+        self.start_mode(CaptureStart::Immediate(Mode::Shot), window, cx)
     }
 
-    fn start_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_mode(&mut self, request: CaptureStart, window: &mut Window, cx: &mut Context<Self>) {
         if !plugins::CAPTURE.enabled(&self.prefs)
+            || (self.retry.is_some()
+                && !matches!(
+                    request,
+                    CaptureStart::Area | CaptureStart::Immediate(Mode::Shot)
+                ))
             || desktop::foreground_check()
             || self.busy
             || self.prompt.is_some()
@@ -270,6 +308,13 @@ impl Launcher {
                 .save(".local/previews/retry.png")
                 .unwrap();
         }
+        // Only stills requested on this page consume the one-shot delay.
+        let (mode, delay) = match request {
+            CaptureStart::Immediate(mode) => (mode, 0),
+            CaptureStart::Area | CaptureStart::Screen => {
+                (Mode::Shot, std::mem::take(&mut self.shot_delay))
+            }
+        };
         self.guide = false;
         self.clear_message = None;
         window.focus(&self.focus, cx);
@@ -279,6 +324,9 @@ impl Launcher {
         cx.spawn(async move |view, cx| {
             let result = async {
                 let _hidden = native::Hidden::hide(owner)?;
+                if delay > 0 && !countdown::wait(owner, delay, services, cx).await? {
+                    return Ok(None);
+                }
                 let snapshot = cx
                     .background_executor()
                     .spawn(async move { (services.capture)() })
@@ -300,7 +348,12 @@ impl Launcher {
                         },
                         move |window, cx| {
                             cx.new(|cx| {
-                                Overlay::new(window, cx, snapshot, services, done, mode, retry)
+                                let mut overlay =
+                                    Overlay::new(window, cx, snapshot, services, done, mode, retry);
+                                if matches!(request, CaptureStart::Screen) {
+                                    overlay.select_monitor();
+                                }
+                                overlay
                             })
                         },
                     )
@@ -510,12 +563,18 @@ impl Launcher {
         cx: &Context<Self>,
     ) -> Div {
         let p = palette(cx);
-        let back = if self.library.return_to == Section::Market {
+        let back = if self.picture_window {
+            "返回图片工具"
+        } else if self.library.return_to == Section::Market {
             "返回市场"
         } else {
             "返回首页"
         };
-        let name = plugin.title;
+        let name = if self.picture_window {
+            "看图与编辑"
+        } else {
+            plugin.title
+        };
         let version = plugin.version;
         div()
             .flex()
@@ -535,7 +594,13 @@ impl Launcher {
                     .gap(px(10.))
                     .h(px(REGULAR))
                     .child(back_button("plugin-back", back, p).on_click(cx.listener(
-                        |this, _, w, cx| this.library_command(Command::ExitPlugin, w, cx),
+                        |this, _, w, cx| {
+                            if this.picture_window {
+                                desktop::pictures::tools(this.tray.handle());
+                            } else {
+                                this.library_command(Command::ExitPlugin, w, cx)
+                            }
+                        },
                     )))
                     .child(
                         div()
@@ -579,162 +644,12 @@ impl Launcher {
             )
     }
 
-    fn capture_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let p = palette(cx);
-        let resume = self.retry.is_some();
-        let title = if resume {
-            "重截原区域"
-        } else {
-            "开始截图"
-        };
-        let keys = self.key.label.as_deref().unwrap_or("Enter");
-        let shortcut = key_group(keys, p);
-        div()
-            .id("capture")
-            .aria_label(title)
-            .aria_keyshortcuts(spoken_keys(keys))
-            .tab_index(1)
-            .overflow_hidden()
-            .px(px(32.))
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .gap(px(18.))
-            .rounded(px(PANEL_RADIUS))
-            .button(p.capture)
-            .border_1()
-            .border_color(rgb(p.line))
-            .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
-            .on_click(cx.listener(|this, _, w, cx| this.start(w, cx)))
-            .when(resume, |s| s.child(icon(Icon::Refresh, 24., p.accent)))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(26.))
-                            .line_height(px(34.))
-                            .child(title),
-                    )
-                    .child(shortcut),
-            )
-            .child(
-                svg()
-                    .data(include_bytes!("../../assets/capture.svg"))
-                    .w(px(208.))
-                    .h(px(120.))
-                    .text_color(rgb(p.accent)),
-            )
-    }
-
     fn clear_retry(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.retry = None;
         self.failed = false;
         self.message = None;
         w.focus(&self.focus, cx);
         cx.notify();
-    }
-
-    fn modes(&self, cx: &Context<Self>) -> Div {
-        let p = palette(cx);
-        let mut row = div()
-            .h(px(if self.retry.is_some() { 150. } else { 120. }))
-            .flex_none()
-            .flex()
-            .gap(px(14.));
-        if let Some(retry) = &self.retry {
-            return row
-                .items_center()
-                .justify_between()
-                .px(px(16.))
-                .bg(rgb(p.panel))
-                .rounded(px(PANEL_RADIUS))
-                .border_1()
-                .border_color(rgb(p.line))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(icon(Icon::Move, 20., p.accent))
-                        .child(format!(
-                            "保留选区  {} × {} px",
-                            retry.area.width(),
-                            retry.area.height()
-                        )),
-                )
-                .child(
-                    div()
-                        .id("reset")
-                        .tab_index(2)
-                        .rounded(px(CONTROL_RADIUS))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .button(p.secondary)
-                        .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
-                        .on_click(cx.listener(|this, _, w, cx| this.clear_retry(w, cx)))
-                        .child("放弃重截  Esc"),
-                );
-        }
-        for (i, (mode, glyph, label, tip)) in [
-            (Mode::Scroll, Icon::Roll, "滚动长图", "自动或手动滚动拼接"),
-            (Mode::Video, Icon::Film, "录屏", "录制选区并导出视频"),
-            (Mode::Ocr, Icon::Scan, "提取文字", "在本机识别选区文字"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let key = self.prefs.keys[i + 1].replace(" + ", "+");
-            row = row.child(
-                div()
-                    .id(label)
-                    .aria_label(label)
-                    .aria_keyshortcuts(spoken_keys(&key))
-                    .tab_index(2 + i as isize)
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .rounded(px(PANEL_RADIUS))
-                    .button(p.quiet.with_fill(p.panel))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .focus_visible(|s| s.border_color(rgb(p.accent)).border_2())
-                    .on_click(cx.listener(move |this, _, w, cx| this.start_mode(mode, w, cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(icon(glyph, 24., p.accent))
-                            .child(compact_keycap(&key, p)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_color(rgb(p.text))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(17.))
-                                    .line_height(px(24.))
-                                    .child(label),
-                            )
-                            .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(tip)),
-                    ),
-            );
-        }
-        row
     }
 
     fn toggle_guide(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -763,6 +678,12 @@ impl Launcher {
                 p.warning,
                 Icon::Shield,
             )
+        } else if self.shot_delay != 0 {
+            (
+                "延时仅用于本页下一次截图，全局快捷键仍立即截图",
+                p.accent,
+                Icon::Timer,
+            )
         } else if let Some(text) = &self.message {
             (text.as_str(), p.accent, Icon::Check)
         } else if self.key.label.is_none() {
@@ -780,12 +701,12 @@ impl Launcher {
         } else {
             (
                 if self.prefs.capture.double {
-                    "单击选窗口  ·  拖动框选  ·  双击复制"
+                    "双击选区复制  ·  Ctrl + S 另存为  ·  Esc 取消"
                 } else {
-                    "单击选窗口  ·  拖动框选  ·  Enter 复制"
+                    "Enter 复制  ·  Ctrl + S 另存为  ·  Esc 取消"
                 },
-                p.quiet.fg,
-                Icon::Move,
+                p.muted,
+                Icon::Click,
             )
         };
         let (icon_id, name, key) = if self.guide {
@@ -923,7 +844,7 @@ fn shortcut_guide(p: &Palette) -> Div {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(1.))
             .child(heading(title))
     };
     let row = |label: &'static str, key| {
@@ -931,14 +852,14 @@ fn shortcut_guide(p: &Palette) -> Div {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(24.))
+            .h(px(22.))
             .child(label)
             .child(key_group(key, p))
     };
     let adjustment = |label, single, ten| {
         div()
-            .mt(px(8.))
-            .pt(px(12.))
+            .mt(px(6.))
+            .pt(px(6.))
             .border_t_1()
             .border_color(rgb(p.line))
             .flex()
@@ -951,24 +872,25 @@ fn shortcut_guide(p: &Palette) -> Div {
     let mut common = column("截图操作");
     for (label, key) in [
         ("切换模式", "F1 – F4"),
+        ("选中鼠标所在屏幕", "Ctrl + A"),
         ("重试截图", "F5"),
         ("移动工具栏", "Tab"),
         ("智能裁剪 / 恢复原框", "I"),
         ("另存为", "Ctrl + S"),
         ("复制截图", "Enter"),
-        ("复制颜色", "Ctrl + C"),
         ("撤销", "Ctrl + Z"),
         ("重做", "Ctrl + Y"),
     ] {
         common = common.child(row(label, key));
     }
-    let mut tools = column("选区标注");
+    let mut tools = column("标注与取色");
     for (_, _, label, key, _) in TOOLS {
         tools = tools.child(row(label, key));
     }
     tools = tools
         .child(row("完成文字输入", "Ctrl + Enter"))
-        .child(row("切换 HEX / RGB", "Shift"));
+        .child(row("切换 HEX / RGB", "Shift"))
+        .child(row("复制颜色", "Ctrl + C"));
     common = common.child(adjustment("移动选区", "方向键", "Shift + 方向键"));
     tools = tools.child(adjustment(
         "调整选区大小",
@@ -977,16 +899,16 @@ fn shortcut_guide(p: &Palette) -> Div {
     ));
     div()
         .flex_1()
-        .px(px(32.))
+        .px(px(20.))
         .flex()
         .items_center()
-        .gap(px(32.))
+        .gap(px(24.))
         .bg(rgb(p.panel))
         .rounded(px(PANEL_RADIUS))
         .border_1()
         .border_color(rgb(p.line))
         .child(common)
-        .child(div().w(px(1.)).h(px(326.)).bg(rgb(p.line)))
+        .child(div().w(px(1.)).h(px(304.)).bg(rgb(p.line)))
         .child(tools)
 }
 
@@ -1145,6 +1067,16 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.dispatch_image(window, cx);
         #[cfg(test)]
+        if self.picture_window {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
+                    native::hwnd(window),
+                    windows_sys::w!("DeskTwill.Test.Width"),
+                    self.viewer.picture_width() as usize as _,
+                );
+            }
+        }
+        #[cfg(test)]
         super::smoke::VIEWER_WIDTH.store(
             self.viewer.picture_width(),
             std::sync::atomic::Ordering::SeqCst,
@@ -1179,6 +1111,26 @@ impl Render for Launcher {
                 #[cfg(all(test, feature = "visual-tests"))]
                 if e.keystroke.key == "f10" {
                     let path = match cx.global::<Theme>().preference {
+                        _ if this.library.section == Section::Capture && this.prompt.is_none() => {
+                            if this.guide {
+                                ".local/previews/shortcuts.png"
+                            } else if w.viewport_size().width < px(810.) {
+                                ".local/previews/capture-compact.png"
+                            } else if w.viewport_size().width > px(1100.) {
+                                ".local/previews/capture-wide.png"
+                            } else if cx.global::<Theme>().preference == Preference::Dark {
+                                ".local/previews/capture-dark.png"
+                            } else if this.shot_delay > 0 {
+                                ".local/previews/capture-delay.png"
+                            } else {
+                                ".local/previews/capture.png"
+                            }
+                        }
+                        _ if w.viewport_size().width < px(810.)
+                            && this.library.section == Section::Viewer =>
+                        {
+                            ".local/previews/viewer-compact.png"
+                        }
                         _ if w.viewport_size().width < px(810.) => {
                             ".local/previews/launcher-compact.png"
                         }
@@ -1221,14 +1173,13 @@ impl Render for Launcher {
                         _ if this.library.section == Section::Market => {
                             ".local/previews/market.png"
                         }
-                        _ if this.library.section == Section::Viewer => this.viewer.preview_path(),
+                        _ if this.picture_window => this.viewer.preview_path(),
+                        _ if this.library.section == Section::Viewer => {
+                            ".local/previews/image-tools.png"
+                        }
                         _ if this.library.section == Section::Notes => ".local/previews/notes.png",
                         _ if this.library.section == Section::History => {
                             ".local/previews/history.png"
-                        }
-                        _ if this.guide => ".local/previews/shortcuts.png",
-                        _ if this.library.section == Section::Capture => {
-                            ".local/previews/capture.png"
                         }
                         _ if this.entries().len() > navigation::SLOTS => {
                             ".local/previews/home-overflow.png"
@@ -1252,6 +1203,12 @@ impl Render for Launcher {
                     this.prompt_key(e, w, cx);
                     return;
                 }
+                if this.picture_window {
+                    if !this.viewer_key(e, w, cx) && !e.is_held && e.keystroke.key == "escape" {
+                        this.request_close(w, cx);
+                    }
+                    return;
+                }
                 if !e.is_held && !this.library.composing() && !this.library.confirming() {
                     if e.keystroke.modifiers.control && e.keystroke.key == "," {
                         this.open_settings(w, cx);
@@ -1265,7 +1222,9 @@ impl Render for Launcher {
                                     && plugins::CAPTURE.enabled(&this.prefs) =>
                             {
                                 this.start_mode(
-                                    [Mode::Scroll, Mode::Video, Mode::Ocr][idx - 1],
+                                    CaptureStart::Immediate(
+                                        [Mode::Scroll, Mode::Video, Mode::Ocr][idx - 1],
+                                    ),
                                     w,
                                     cx,
                                 )
@@ -1299,10 +1258,10 @@ impl Render for Launcher {
                         if this.guide {
                             this.toggle_guide(w, cx);
                         } else {
-                            this.start(w, cx);
+                            this.start_mode(CaptureStart::Area, w, cx);
                         }
                     }
-                    "f1" => this.start(w, cx),
+                    "f1" => this.start_mode(CaptureStart::Area, w, cx),
                     "escape" if this.guide => this.toggle_guide(w, cx),
                     "escape" if resume => this.clear_retry(w, cx),
                     "?" | "/"
@@ -1325,7 +1284,9 @@ impl Render for Launcher {
         }
         self.viewer.fullscreen = fullscreen;
         let header = if viewport.height < px(550.) { 48. } else { 60. };
-        let rail_width = if viewport.width >= px(940.) {
+        let rail_width = if self.picture_window {
+            0.
+        } else if viewport.width >= px(940.) {
             EXPANDED_RAIL
         } else {
             RAIL_WIDTH
@@ -1335,7 +1296,12 @@ impl Render for Launcher {
             - if fullscreen {
                 0.
             } else {
-                header + STATUS_HEIGHT
+                header
+                    + if self.picture_window {
+                        0.
+                    } else {
+                        STATUS_HEIGHT
+                    }
             };
         let home = !self.settings.visible && self.library.section == Section::Home;
         let capture = !self.settings.visible && self.library.section == Section::Capture;
@@ -1349,7 +1315,7 @@ impl Render for Launcher {
         } else if capture && self.guide {
             488.
         } else if capture {
-            436.
+            400.
         } else {
             320.
         });
@@ -1402,13 +1368,15 @@ impl Render for Launcher {
             .flex()
             .flex_1()
             .min_h_0()
-            .when(!fullscreen, |s| {
+            .when(!fullscreen && !self.picture_window, |s| {
                 s.child(self.rail(available_height, rail_width, cx))
             })
             .child(workspace);
         let root = root
             .child(shell)
-            .when(!fullscreen, |s| s.child(self.status_bar(cx)));
+            .when(!fullscreen && !self.picture_window, |s| {
+                s.child(self.status_bar(cx))
+            });
         if let Some(prompt) = self.prompt {
             let backdrop = div().absolute().top_0().left_0().size_full().occlude();
             #[cfg(test)]

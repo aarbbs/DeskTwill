@@ -157,5 +157,31 @@ fn benchmark_viewer() -> Result<()> {
             assert_eq!(pic.width, side);
         }
     }
+    // Measure editing separately, after both cold/warm decode pairs.
+    let pic = decoder.open(&path)?;
+    let mut edits = edit::Edits::new(&pic);
+    edits.levels = [5, 12, 30];
+    let start = Instant::now();
+    let base = edit::Preview::new(&pic);
+    std::hint::black_box(base.render(edits));
+    let cold = start.elapsed().as_micros();
+    let mut samples = vec![];
+    for value in -10..10 {
+        edits.levels[0] = value;
+        let start = Instant::now();
+        std::hint::black_box(base.render(edits));
+        samples.push(start.elapsed().as_micros());
+    }
+    samples.sort_unstable();
+    edits.rotate();
+    let start = Instant::now();
+    let copy = dir.path().join("copy.png");
+    edits.save_copy(&pic, &copy)?;
+    let save = start.elapsed().as_micros();
+    assert_eq!(image::image_dimensions(copy)?, (8000, 8000));
+    println!(
+        "EDIT 8000x8000 first_us={cold} warm_n=20 p50_us={} p95_us={} rotate_save_us={save}",
+        samples[9], samples[18]
+    );
     Ok(())
 }

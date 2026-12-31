@@ -230,7 +230,7 @@ pub struct Palette {
     pub warning_bg: u32,
     pub error: u32,
     pub error_bg: u32,
-    pub capture: Button,
+    pub capture_bg: u32,
     pub primary: Button,
     pub secondary: Button,
     pub quiet: Button,
@@ -264,7 +264,7 @@ pub(super) const LIGHT: Palette = Palette {
     warning_bg: 0xffefd9,
     error: 0xb3213e,
     error_bg: 0xffe6ea,
-    capture: Button::filled(0x143238, 0xe6f4f0, 0xdaf0ea, 0xcbe9e2),
+    capture_bg: 0xe5f6f0,
     primary: Button::filled(0xffffff, 0x09665f, 0x075751, 0x084640),
     secondary: Button::filled(0x223840, 0xedf2f3, 0xe2eaed, 0xd4e0e4),
     quiet: Button::plain(0x1c343c, 0xeef4f4, 0xdceaea),
@@ -293,7 +293,7 @@ pub(super) const DARK: Palette = Palette {
     warning_bg: 0x483322,
     error: 0xff96aa,
     error_bg: 0x4b2432,
-    capture: Button::filled(0xe2f9f4, 0x183733, 0x214640, 0x2a524c),
+    capture_bg: 0x163432,
     primary: Button::filled(0x082e29, 0x78dfc6, 0x97eddb, 0x5dcdb4),
     secondary: Button::filled(0xecf4f5, 0x2d3c42, 0x384950, 0x44575e),
     quiet: Button::plain(0xe2eded, 0x2b3b41, 0x33494d),
@@ -433,7 +433,6 @@ mod tests {
         };
         for p in [&LIGHT, &DARK] {
             for button in [
-                p.capture,
                 p.primary,
                 p.secondary,
                 p.selected,
@@ -448,6 +447,8 @@ mod tests {
                 assert_ne!(hover, pressed);
             }
             assert!(p.disabled.feedback.is_none());
+            readable(p.text, p.capture_bg);
+            readable(p.quiet.fg, p.capture_bg);
             readable(p.muted, p.rail);
             readable(p.accent, p.rail);
             readable(p.quiet.fg, p.base);

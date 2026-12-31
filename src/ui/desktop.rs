@@ -1,6 +1,7 @@
 //! Native integration stays on the launcher's UI thread. No shell or registry
 //! interaction from isolated desktops, including packaged launch checks.
 use anyhow::{Result, ensure};
+pub(super) mod pictures;
 use std::ptr::{null, null_mut};
 use std::{
     ffi::OsString,
@@ -87,6 +88,7 @@ const REOPEN: u32 = EVENT + 2;
 const PROP: &str = "DeskTwill.Main.C038A64A";
 const SUB: usize = 0x4454;
 pub enum Action {
+    Picture(pictures::Event),
     Image(PathBuf),
     HidePrivate,
     Show,
@@ -225,6 +227,7 @@ struct Hook {
     tx: async_channel::Sender<Action>,
     taskbar: u32,
     installed: std::cell::Cell<bool>,
+    picture: bool,
 }
 impl Hook {
     fn ensure_icon(&self, h: HWND) -> bool {
@@ -254,10 +257,14 @@ impl Tray {
             tx,
             taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             installed: false.into(),
+            picture: pictures::active(),
         });
         let attached =
             unsafe { SetWindowSubclass(h, Some(proc), SUB, (&*hook as *const Hook) as usize) != 0 };
-        if attached && !isolated() {
+        if attached {
+            pictures::mark(h, hook.picture);
+        }
+        if attached && !isolated() && !hook.picture {
             unsafe {
                 hook.session
                     .set(WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION) != 0);
@@ -273,6 +280,9 @@ impl Tray {
             },
             rx,
         )
+    }
+    pub fn handle(&self) -> HWND {
+        self.h
     }
     pub fn set_plugins(&self, notes: bool, history: bool) {
         self.hook.plugins.set((notes, history));
@@ -301,7 +311,7 @@ impl Tray {
     pub fn install(&self) -> bool {
         #[cfg(test)]
         super::smoke::TRAY_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.attached && !isolated() && self.hook.ensure_icon(self.h)
+        self.attached && !self.hook.picture && !isolated() && self.hook.ensure_icon(self.h)
     }
     pub fn announce(&self, version: &semver::Version) -> bool {
         if isolated() || unsafe { GetForegroundWindow() == self.h } || !self.install() {
@@ -353,6 +363,7 @@ impl Drop for Tray {
                 if self.hook.session.replace(false) {
                     WTSUnRegisterSessionNotification(self.h);
                 }
+                pictures::unmark(self.h);
                 RemovePropW(self.h, wide(PROP).as_ptr());
                 RemoveWindowSubclass(self.h, Some(proc), SUB);
             }
@@ -371,6 +382,9 @@ unsafe extern "system" fn proc(
         // SetWindowSubclass and Drop run on this same thread. Do not hold the
         // reference across TrackPopupMenu, which may process nested messages.
         let hook = &*(data as *const Hook);
+        if let Some(event) = pictures::event(msg, wp, lp, hook.picture) {
+            return hook.tx.try_send(Action::Picture(event)).is_ok() as isize;
+        }
         if msg == WM_COPYDATA && lp != 0 {
             // Windows owns this buffer only during the synchronous callback.
             let packet = &*(lp as *const COPYDATASTRUCT);
@@ -427,7 +441,7 @@ unsafe extern "system" fn proc(
             }
             return 0;
         }
-        if msg != 0 && msg == hook.taskbar && !isolated() {
+        if msg != 0 && msg == hook.taskbar && !hook.picture && !isolated() {
             hook.installed.set(false);
             if !hook.ensure_icon(h) && IsWindowVisible(h) == 0 {
                 ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -440,6 +454,7 @@ unsafe extern "system" fn proc(
             if hook.installed.replace(false) {
                 notify(h, NIM_DELETE);
             }
+            pictures::unmark(h);
             RemovePropW(h, wide(PROP).as_ptr());
             RemoveWindowSubclass(h, Some(proc), SUB);
         }

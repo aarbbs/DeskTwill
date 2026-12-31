@@ -6,6 +6,8 @@ pub enum Icon {
     Home,
     Picture,
     Fullscreen,
+    Monitor,
+    Timer,
     Rotate,
     Previous,
     Next,
@@ -63,6 +65,10 @@ pub enum Icon {
 
 pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
     let d = match glyph {
+        Icon::Monitor => "M5 4H19Q21 4 21 6V15Q21 17 19 17H5Q3 17 3 15V6Q3 4 5 4ZM12 17V21M8 21H16",
+        Icon::Timer => {
+            "M9 2H15M12 2V5M18 7L20 5M20 13A8 8 0 1 1 4 13A8 8 0 1 1 20 13M12 9V13L15 15"
+        }
         Icon::Fullscreen => "M9 4H4V9M15 4H20V9M4 15V20H9M20 15V20H15",
         Icon::Rotate => "M5 8A8 8 0 1 0 12 4H5M9 1L5 4L9 7M9 11H15V16H9Z",
         Icon::Picture => {

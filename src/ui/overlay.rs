@@ -234,6 +234,15 @@ impl Overlay {
         self.map(window).physical(p.x.into(), p.y.into())
     }
 
+    pub(super) fn select_monitor(&mut self) {
+        self.crop.reset();
+        self.error = None;
+        self.anchor = self.selection.pointer;
+        self.selection.chosen = Some(self.snap.scene.monitor(self.anchor));
+        self.flipped = false;
+        self.resumed = false;
+    }
+
     fn down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.handle_offset.is_some() {
             return;

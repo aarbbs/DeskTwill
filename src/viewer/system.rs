@@ -18,6 +18,22 @@ impl Drop for Runtime {
     }
 }
 
+pub fn decoder_extensions() -> Result<Vec<String>> {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+    let _runtime = Runtime;
+    let mut extensions = Vec::new();
+    for codec in BitmapDecoder::GetDecoderInformationEnumerator()? {
+        for ext in codec.FileExtensions()? {
+            extensions.push(
+                ext.to_string_lossy()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    Ok(extensions)
+}
+
 pub(super) fn decode(bytes: &[u8]) -> Result<Vec<Frame>> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
     let _runtime = Runtime;
@@ -54,6 +70,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<Frame>> {
 
 #[test]
 fn system_decodes_real_pixels() -> Result<()> {
+    assert!(decoder_extensions()?.iter().any(|e| e == "png"));
     let image = image::RgbaImage::from_pixel(24, 16, image::Rgba([9, 87, 202, 255]));
     let mut data = Cursor::new(Vec::new());
     image.write_to(&mut data, ImageFormat::Png)?;

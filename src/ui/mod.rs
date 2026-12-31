@@ -251,10 +251,14 @@ fn launcher_scales_with_logical_workspace_and_caps_large_displays() {
 
 fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     native::init();
-    let image = (!desktop::isolated())
+    let picture = desktop::pictures::active();
+    if picture && !desktop::pictures::valid_parent() {
+        return;
+    }
+    let image = (!picture && !desktop::isolated())
         .then(|| associations::IMAGES.argument(std::env::args_os().skip(1)))
         .flatten();
-    if desktop::existing(startup(), image.as_deref()) {
+    if !picture && desktop::existing(startup(), image.as_deref()) {
         return;
     }
     gpui_platform::application().run(move |cx: &mut App| {
@@ -262,14 +266,29 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         cx.bind_keys([overlay::loupe_binding()]);
         theme::Theme::init(cx, data_dir.as_ref().map(|dir| dir.join("theme.txt")));
         let foreground_check = desktop::foreground_check();
-        let (mut prefs, placement) = data_dir
-            .as_deref()
-            .and_then(|dir| crate::store::Store::open(dir).ok())
-            .map(|db| {
-                let prefs = options::Options::load(&db).unwrap_or_default();
-                (prefs, placement::Placement::load(&db))
-            })
-            .unwrap_or_default();
+        let (mut prefs, placement) = if picture {
+            (
+                options::Options {
+                    onboarded: true,
+                    closing: options::Closing::Exit,
+                    viewer_defaults_seen: std::env::var_os("DESKTWILL_PICTURE_SEEN")
+                        .is_some_and(|v| v == "1")
+                        || cfg!(test) && std::env::var_os("DESKTWILL_VIEWER_SAMPLE").is_some(),
+                    plugins: [("viewer".to_owned(), true)].into(),
+                    ..Default::default()
+                },
+                None,
+            )
+        } else {
+            data_dir
+                .as_deref()
+                .and_then(|dir| crate::store::Store::open(dir).ok())
+                .map(|db| {
+                    let prefs = options::Options::load(&db).unwrap_or_default();
+                    (prefs, placement::Placement::load(&db))
+                })
+                .unwrap_or_default()
+        };
         if foreground_check {
             // The script closes this non-interactive window with WM_CLOSE only.
             prefs.closing = options::Closing::Exit;
@@ -277,7 +296,11 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         cx.set_global(prefs.capture);
         // Login is always silent. Any outstanding consent stays pending until
         // the first explicit activation, including a shortcut from the tray.
-        let hidden = startup();
+        let hidden = !picture
+            && (startup()
+                || (image.is_some()
+                    && prefs.onboarded
+                    && launcher::plugins::VIEWER.enabled(&prefs)));
         let (key, events) = crate::hotkey::Hotkey::register(
             launcher::plugins::CAPTURE
                 .enabled(&prefs)
@@ -301,7 +324,11 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
         });
         let open = cx.open_window(
             WindowOptions {
-                titlebar: title("DeskTwill"),
+                titlebar: title(if picture {
+                    desktop::pictures::TITLE
+                } else {
+                    "DeskTwill"
+                }),
                 display_id,
                 window_bounds: Some(main_bounds),
                 show: !hidden && !foreground_check,
@@ -336,6 +363,10 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
                     .is_err()
                 {
                     cx.quit();
+                    return;
+                }
+                if picture {
+                    desktop::pictures::ready(native::hwnd(w));
                     return;
                 }
                 view.ready(hidden, w, cx);

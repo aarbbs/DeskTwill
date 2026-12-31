@@ -8,7 +8,8 @@ mod capture;
 mod clipboard;
 mod notes;
 mod viewer;
-pub(super) use viewer::{VIEWER, Viewer};
+pub(in crate::ui) use viewer::VIEWER;
+pub(super) use viewer::{Leave, Session, Viewer};
 
 pub(in crate::ui) use capture::CAPTURE;
 pub(super) use clipboard::{CLIPS, HISTORY};
@@ -148,6 +149,9 @@ impl Launcher {
         self.apply_options(prefs, cx)?;
         if !enabled {
             self.library.unload(plugin.section);
+            if plugin.section == Section::Viewer {
+                self.viewer.clear(cx);
+            }
         } else if plugin.consent.is_none() {
             // Re-enabling a sensitive plugin never grants access to its service.
             (plugin.load)(&mut self.library, cx)?;
@@ -194,7 +198,7 @@ mod tests {
         let fresh = Options::load(&db)?;
         assert_eq!(
             active(&fresh).map(|p| p.id).collect::<Vec<_>>(),
-            ["capture", "notes", "clipboard"]
+            ["capture", "notes", "clipboard", "viewer"]
         );
         let mut p = fresh;
         CLIPS.remember(&db)?;
@@ -235,14 +239,14 @@ mod tests {
         let db = crate::store::Store::open(dir.path())?;
         db.put("desktop.v1", r#"{"onboarded":true}"#)?;
         let mut prefs = Options::load(&db)?;
-        assert_eq!(active(&prefs).count(), 3);
+        assert_eq!(active(&prefs).count(), 4);
         prefs.plugins.insert(CLIPS.id.into(), false);
         prefs.save(&db)?;
         let mut prefs = Options::load(&db)?;
         assert!(pending(&prefs).is_none());
         assert_eq!(
             active(&prefs).map(|p| p.id).collect::<Vec<_>>(),
-            [CAPTURE.id, NOTES.id]
+            [CAPTURE.id, NOTES.id, VIEWER.id]
         );
         prefs.plugins.insert(CLIPS.id.into(), true);
         assert_eq!(pending(&prefs).unwrap().scope, HISTORY.scope);

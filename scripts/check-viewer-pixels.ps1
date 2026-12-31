@@ -6,8 +6,8 @@ param()
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore
 $root = Split-Path -Parent $PSScriptRoot
-$width = 1040
-$height = 626
+$width = 1224
+$height = 658
 function Get-DeskTwillRegionHash {
     param([string]$File, [int]$ExpectedWidth, [int]$ExpectedHeight, [int]$Left, [int]$Top)
     $inputFile = [IO.File]::OpenRead((Join-Path $root $File))
@@ -31,9 +31,9 @@ function Get-DeskTwillRegionHash {
     }
 }
 
-# The 1056 x 642 viewport starts at (204,126). Exclude the outer 8 pixels
+# The 1240 x 674 viewport starts at (20,126). Exclude the outer 8 pixels
 # to avoid the toolbar and rounded corners, retaining all interior tile seams.
-$expected = Get-DeskTwillRegionHash '.local\tile-lab\venus.png' 21600 11206 10280 5290
-$actual = Get-DeskTwillRegionHash '.local\previews\bench-venus-1.png' 1280 864 212 134
+$expected = Get-DeskTwillRegionHash '.local\tile-lab\venus.png' 21600 11206 10188 5274
+$actual = Get-DeskTwillRegionHash '.local\previews\bench-venus-1.png' 1280 864 28 134
 if ($actual -ne $expected) { throw "RGB mismatch. Expected $expected, found $actual" }
 "1:1 PNG matched $($width*$height) pixels across tile boundaries. SHA256 $actual"

@@ -17,6 +17,7 @@ pub(super) enum Closing {
 #[serde(default)]
 pub(super) struct Options {
     pub onboarded: bool,
+    pub viewer_defaults_seen: bool,
     pub reviewed: Vec<String>,
     // The stored map contains switches. Missing IDs stay off on upgrade.
     #[serde(rename = "installed_plugins")]
@@ -59,6 +60,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             onboarded: false,
+            viewer_defaults_seen: false,
             reviewed: Vec::new(),
             plugins: super::launcher::plugins::defaults(),
             plugin_seen: Default::default(),

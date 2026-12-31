@@ -72,7 +72,7 @@ fn png_crosses_strip_tile_and_odd_image_edges() -> Result<()> {
                 .as_ref()
                 .unwrap()
                 .requests
-                .send_blocking(Request {
+                .send_blocking(Request::Tiles {
                     keys: vec![Key { x, y, step: 1 }],
                     turns: rotation,
                     reply: send,
@@ -133,7 +133,7 @@ fn native_formats_use_smaller_preview_and_read_exact_edges() -> Result<()> {
                 .as_ref()
                 .unwrap()
                 .requests
-                .send_blocking(Request {
+                .send_blocking(Request::Tiles {
                     keys: vec![key],
                     turns: 0,
                     reply,

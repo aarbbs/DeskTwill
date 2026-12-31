@@ -4,7 +4,13 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::{Dwm::*, Gdi::ClientToScreen},
+    Graphics::{
+        Dwm::*,
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow,
+        },
+    },
     UI::{
         HiDpi::*,
         Input::KeyboardAndMouse::{
@@ -239,14 +245,57 @@ pub fn show_overlay(h: HWND, area: Rect) -> Result<()> {
 
 pub const ESC_ID: usize = 0x1b01;
 
-fn install_escape(h: HWND, live: bool) {
+/// Keep the countdown out of the focus chain so menus can stay open.
+pub fn show_countdown(h: HWND, owner: HWND) -> Result<bool> {
     unsafe {
-        if (live || GetForegroundWindow() != h)
-            && SetWindowSubclass(h, Some(escape_bridge), ESC_ID, live as usize) != 0
-            && RegisterHotKey(h, ESC_ID as i32, MOD_NOREPEAT, VK_ESCAPE as u32) == 0
-        {
-            RemoveWindowSubclass(h, Some(escape_bridge), ESC_ID);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let screen = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        ensure!(
+            GetMonitorInfoW(screen, &mut monitor) != 0,
+            "无法定位倒计时窗口"
+        );
+        dwm_option(h, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        SetWindowLongW(h, GWL_STYLE, WS_POPUP as i32);
+        let style = (GetWindowLongW(h, GWL_EXSTYLE) as u32 & !WS_EX_APPWINDOW)
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW;
+        SetWindowLongW(h, GWL_EXSTYLE, style as i32);
+        for _ in 0..2 {
+            let dpi = GetDpiForWindow(h) as i32;
+            ensure!(
+                SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    monitor.rcWork.left + 12 * dpi / 96,
+                    monitor.rcWork.top + 12 * dpi / 96,
+                    246 * dpi / 96,
+                    52 * dpi / 96,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED
+                ) != 0,
+                "无法显示倒计时窗口"
+            );
         }
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        ensure!(IsWindowVisible(h) != 0, "无法显示倒计时窗口");
+    }
+    Ok(install_escape(h, true))
+}
+
+fn install_escape(h: HWND, live: bool) -> bool {
+    unsafe {
+        if (!live && GetForegroundWindow() == h)
+            || SetWindowSubclass(h, Some(escape_bridge), ESC_ID, live as usize) == 0
+        {
+            return false;
+        }
+        if RegisterHotKey(h, ESC_ID as i32, MOD_NOREPEAT, VK_ESCAPE as u32) == 0 {
+            RemoveWindowSubclass(h, Some(escape_bridge), ESC_ID);
+            return false;
+        }
+        true
     }
 }
 pub fn remove_escape(h: HWND) {

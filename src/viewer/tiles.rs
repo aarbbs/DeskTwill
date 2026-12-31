@@ -5,6 +5,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
+use super::geometry::{Size, Transform};
 use super::*;
 use async_channel::{Receiver, Sender, bounded};
 use image::{RgbaImage, metadata::Orientation};
@@ -14,8 +15,8 @@ use std::io::{BufReader, Seek};
 // boundaries inside the source, while GPU textures stay at most 512².
 pub const EDGE: u32 = 510;
 pub const MAX_FILE: u64 = 1024 * MIB;
-const MAX_SIDE: u32 = 65535;
-const MAX_PIXELS: u64 = 768_000_000;
+pub(super) const MAX_SIDE: u32 = 65535;
+pub(super) const MAX_PIXELS: u64 = 768_000_000;
 const DIRECT: u64 = 16_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,15 +26,6 @@ pub struct Key {
     pub y: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Region {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-type Size = (u32, u32);
 type Surface = Arc<gpui::RenderImage>;
 pub type Progress = Sender<Picture>;
 
@@ -41,69 +33,17 @@ fn surface(pixels: RgbaImage) -> Surface {
     Arc::new(gpui::RenderImage::new(vec![Frame::new(pixels)]))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Transform {
-    // Horizontal reflection, followed by clockwise quarter turns.
-    mirror: bool,
-    turns: u8,
-}
-
-impl Transform {
-    fn from_exif(o: Orientation) -> Self {
-        use Orientation::*;
-        let (mirror, turns) = match o {
-            NoTransforms => (false, 0),
-            Rotate90 => (false, 1),
-            Rotate180 => (false, 2),
-            Rotate270 => (false, 3),
-            FlipHorizontal => (true, 0),
-            FlipVertical => (true, 2),
-            Rotate90FlipH => (true, 3),
-            Rotate270FlipH => (true, 1),
-        };
-        Self { mirror, turns }
-    }
-    fn size(self, (w, h): Size) -> Size {
-        if self.turns % 2 == 1 { (h, w) } else { (w, h) }
-    }
-    fn inverse(self, mut r: Region, size: Size) -> Region {
-        let (_, mut height) = self.size(size);
-        let mut width = self.size(size).0;
-        for _ in 0..self.turns {
-            r = Region {
-                x: r.y,
-                y: width - r.x - r.w,
-                w: r.h,
-                h: r.w,
-            };
-            std::mem::swap(&mut width, &mut height);
-        }
-        if self.mirror {
-            r.x = size.0 - r.x - r.w;
-        }
-        r
-    }
-    fn apply(self, mut buf: RgbaImage) -> RgbaImage {
-        use image::imageops::*;
-        if self.mirror {
-            flip_horizontal_in_place(&mut buf);
-        }
-        match self.turns {
-            1 => rotate90(&buf),
-            2 => {
-                rotate180_in_place(&mut buf);
-                buf
-            }
-            3 => rotate270(&buf),
-            _ => buf,
-        }
-    }
-}
-
-struct Request {
-    keys: Vec<Key>,
-    turns: u8,
-    reply: Sender<Result<Vec<(Key, Surface)>>>,
+enum Request {
+    Tiles {
+        keys: Vec<Key>,
+        turns: u8,
+        reply: Sender<Result<Vec<(Key, Surface)>>>,
+    },
+    Crop {
+        area: Region,
+        turns: u8,
+        reply: Sender<Result<RgbaImage>>,
+    },
 }
 
 pub struct Source {
@@ -112,10 +52,19 @@ pub struct Source {
 }
 
 impl Source {
+    // Export once at native resolution on the existing codec thread.
+    pub(super) fn crop(&self, area: Region, turns: u8) -> Result<RgbaImage> {
+        let (reply, rx) = bounded(1);
+        self.requests
+            .send_blocking(Request::Crop { area, turns, reply })
+            .map_err(|_| anyhow::anyhow!("图片读取已停止。"))?;
+        rx.recv_blocking().context("图片读取已停止。")?
+    }
+
     pub async fn fetch(&self, keys: Vec<Key>, turns: u8) -> Result<Vec<(Key, Surface)>> {
         let (reply, rx) = bounded(1);
         self.requests
-            .send(Request { keys, turns, reply })
+            .send(Request::Tiles { keys, turns, reply })
             .await
             .map_err(|_| anyhow::anyhow!("图片读取已停止。"))?;
         rx.recv().await.context("图片读取已停止。")?
@@ -179,16 +128,33 @@ impl Prepared {
         Ok((trans, rect))
     }
 
-    fn batch(&mut self, job: &Request) -> Result<Vec<(Key, Surface)>> {
+    fn crop(&mut self, area: Region, turns: u8) -> Result<RgbaImage> {
+        let transform = Transform {
+            turns: (self.transform.turns + turns) % 4,
+            ..self.transform
+        };
+        let r = transform.inverse(area, self.size);
+        let pixels = match &mut self.store {
+            Storage::Native(codec) => codec.read(1, r)?,
+            Storage::Rows(b) => b.read(1, r)?,
+        };
+        Ok(transform.apply(pixels))
+    }
+
+    fn batch(
+        &mut self,
+        keys: &[Key],
+        turns: u8,
+        reply: &Sender<Result<Vec<(Key, Surface)>>>,
+    ) -> Result<Vec<(Key, Surface)>> {
         // Unindexed JPEGs may rescan all preceding scanlines on every crop.
         // Request adjacent visible tiles in one bounded decoder call.
-        let step = job.keys.first().context("缺少图块")?.step;
-        let parts = job
-            .keys
+        let step = keys.first().context("缺少图块")?.step;
+        let parts = keys
             .iter()
             .map(|&key| {
                 ensure!(key.step == step, "图块分辨率不一致。");
-                let (transform, rect) = self.region(key, job.turns)?;
+                let (transform, rect) = self.region(key, turns)?;
                 Ok((key, transform, rect))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -217,7 +183,7 @@ impl Prepared {
         parts
             .into_iter()
             .map(|(k, transform, r)| {
-                ensure!(!job.reply.is_closed(), "已取消。");
+                ensure!(!reply.is_closed(), "已取消。");
                 let pixels = match (&mut self.store, &group) {
                     (Storage::Rows(b), _) => b.read(step, r)?,
                     (_, Some(buf)) => {
@@ -234,8 +200,14 @@ impl Prepared {
 
 fn serve(mut image: Prepared, requests: Receiver<Request>) {
     while let Ok(job) = requests.recv_blocking() {
-        if !job.reply.is_closed() {
-            let _ = job.reply.send_blocking(image.batch(&job));
+        match job {
+            Request::Tiles { keys, turns, reply } if !reply.is_closed() => {
+                let _ = reply.send_blocking(image.batch(&keys, turns, &reply));
+            }
+            Request::Crop { area, turns, reply } if !reply.is_closed() => {
+                let _ = reply.send_blocking(image.crop(area, turns));
+            }
+            _ => {}
         }
     }
 }

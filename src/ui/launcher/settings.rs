@@ -33,7 +33,7 @@ fn key_slots(section: Section) -> std::ops::Range<usize> {
 }
 
 #[derive(Clone, Copy)]
-enum Op {
+pub(super) enum Op {
     Page(Page),
     Listen(usize),
     Reset,
@@ -313,7 +313,7 @@ impl Library {
 }
 
 impl Launcher {
-    fn setting(&mut self, op: Op, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn setting(&mut self, op: Op, cx: &mut Context<Self>) -> Result<()> {
         let mut p = self.prefs.clone();
         match op {
             Op::Theme(which) => {

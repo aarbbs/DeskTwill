@@ -7,13 +7,13 @@ pub(super) type Confirmation = (String, String, String, bool);
 const RELEASE_NOTES: [(Icon, &str, &str); 4] = [
     (
         Icon::Picture,
-        "图片查看器",
-        "在插件市场启用后，可打开本机图片和动图，按左右键浏览同一文件夹。",
+        "图片工具",
+        "独立窗口看图与编辑，支持大图裁剪和图片格式转换。",
     ),
     (
         Icon::Folder,
         "默认看图应用",
-        "从查看器进入 Windows 设置，按文件类型选择 DeskTwill。",
+        "首次看图时可在 Windows 中为所有支持的格式设置默认应用。",
     ),
     (
         Icon::Home,
@@ -122,6 +122,12 @@ pub(super) fn segment(
         .aria_selected(selected)
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
+}
+
+impl Options {
+    fn offer_viewer_defaults(&self) -> bool {
+        !self.onboarded && !self.viewer_defaults_seen && plugins::VIEWER.enabled(self)
+    }
 }
 
 impl Launcher {
@@ -271,6 +277,14 @@ impl Launcher {
         Ok(())
     }
     pub(super) fn request_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.picture_window {
+            if self.busy || self.prompt.is_some() {
+                desktop::pictures::stay(self.tray.handle());
+            } else if !self.guard_edit(plugins::Leave::Quit, w, cx) {
+                cx.quit();
+            }
+            return;
+        }
         if self.busy
             || matches!(self.update, updates::State::Installing)
             || matches!(self.prompt, Some(Prompt::Close { .. }))
@@ -294,7 +308,7 @@ impl Launcher {
         &mut self,
         choice: Closing,
         remember: bool,
-        w: &Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.save_before_close(cx) {
@@ -326,7 +340,7 @@ impl Launcher {
         }
         self.prompt = self.deferred_prompt.take();
         if choice == Closing::Exit {
-            cx.quit()
+            self.quit_with_pictures(cx);
         } else {
             cx.notify()
         }
@@ -337,7 +351,9 @@ impl Launcher {
             let accept = matches!(choice, Choice::Accept);
             self.prompt = None;
             w.focus(&self.focus, cx);
-            if self.settings.visible {
+            if self.viewer.confirming_edit() {
+                self.resolve_edit(accept, cx);
+            } else if self.settings.visible {
                 self.resolve_setting(accept, w, cx);
             } else if self.library.confirming() {
                 self.library_command(
@@ -354,7 +370,9 @@ impl Launcher {
             return;
         }
         match (&mut self.prompt, choice) {
-            (Some(Prompt::Welcome { viewer, .. }), Choice::Viewer) if !self.prefs.onboarded => {
+            (Some(Prompt::Welcome { viewer, .. }), Choice::Viewer)
+                if self.prefs.offer_viewer_defaults() =>
+            {
                 *viewer = !*viewer
             }
             (Some(Prompt::Welcome { login, .. }), Choice::Login) => *login = !*login,
@@ -378,18 +396,13 @@ impl Launcher {
                 }),
                 Choice::Accept,
             ) => {
-                let configure = *viewer && !self.prefs.onboarded;
+                let configure = *viewer && self.prefs.offer_viewer_defaults();
                 let values = (*login, *record, *limit, *remove);
                 if let Err(e) = self.finish_setup(values.0, values.1, values.2, values.3, cx) {
                     self.prompt_error = Some(e.to_string())
                 } else if configure {
-                    if self.set_plugin_enabled(&plugins::VIEWER, true, cx).is_ok() {
-                        self.open_entry(&plugins::VIEWER, Section::Home, w, cx);
-                        self.configure_viewer(cx);
-                    } else {
-                        self.failed = true;
-                        self.message = Some("无法保存图片查看器设置，请到插件市场重试。".into());
-                    }
+                    self.open_entry(&plugins::VIEWER, Section::Home, w, cx);
+                    self.configure_viewer(cx);
                 }
             }
             (Some(Prompt::Close { remember }), Choice::Remember) => *remember = !*remember,
@@ -433,11 +446,14 @@ impl Launcher {
                     (Some(Prompt::Changes), _) => &[6, 3],
                     (Some(Prompt::Confirm), _) => &[6, 7, 3],
                     (Some(Prompt::Close { .. }), _) => &[0, 1, 2, 3],
-                    (_, None) if !self.prefs.onboarded => &[0, 8, 6, 7],
-                    (_, Some(p)) if !self.prefs.onboarded && p.scope == plugins::HISTORY.scope => {
+                    (_, None) if self.prefs.offer_viewer_defaults() => &[0, 8, 6, 7],
+                    (_, Some(p))
+                        if self.prefs.offer_viewer_defaults()
+                            && p.scope == plugins::HISTORY.scope =>
+                    {
                         &[0, 1, 2, 3, 4, 5, 8, 6, 7]
                     }
-                    (_, _) if !self.prefs.onboarded => &[0, 1, 8, 6, 7],
+                    (_, _) if self.prefs.offer_viewer_defaults() => &[0, 1, 8, 6, 7],
                     (_, None) => &[0, 6, 7],
                     (_, Some(p)) if p.scope != plugins::HISTORY.scope => &[0, 1, 6, 7],
                     _ => &[0, 1, 2, 3, 4, 5, 6, 7],
@@ -568,7 +584,14 @@ impl Launcher {
                 p.primary,
             ))),
             Prompt::Confirm => {
-                let (title, detail, ok, danger) = if self.settings.visible {
+                let (title, detail, ok, danger) = if self.viewer.confirming_edit() {
+                    (
+                        "放弃图片编辑？".into(),
+                        "尚未保存的修改会丢失。原图不受影响。".into(),
+                        "放弃修改".into(),
+                        true,
+                    )
+                } else if self.settings.visible {
                     self.settings.confirmation(&self.update)
                 } else {
                     self.library.confirmation()
@@ -698,10 +721,10 @@ impl Launcher {
                                         .child(counts),
                                 )
                             })
-                            .when(!self.prefs.onboarded, |g| {
+                            .when(self.prefs.offer_viewer_defaults(), |g| {
                                 g.child(line()).child(row(
-                                    "启用图片查看器并设置默认应用",
-                                    "确认后打开 Windows 设置，由你选择用 DeskTwill 打开的图片格式。",
+                                    "设置默认看图应用",
+                                    "查看器已启用。打开 Windows 设置，为所有支持的格式选择 DeskTwill。",
                                     viewer,
                                     Choice::Viewer,
                                 ))

@@ -28,6 +28,7 @@ static OBSERVED: AtomicU32 = AtomicU32::new(0);
 pub(super) fn observed(bit: u32) {
     OBSERVED.fetch_or(bit, Ordering::SeqCst);
 }
+pub(super) static PICTURE_PID: AtomicU32 = AtomicU32::new(0);
 pub(super) static VIEWER_WIDTH: AtomicU32 = AtomicU32::new(0);
 static WELCOME_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub(super) fn welcome_frame(visible: bool) {
@@ -256,7 +257,9 @@ unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> i32 {
         let q = &mut *(data as *mut Query);
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
-        if pid != std::process::id() || (q.visible && IsWindowVisible(h) == 0) {
+        if (pid != std::process::id() && pid != PICTURE_PID.load(Ordering::SeqCst))
+            || (q.visible && IsWindowVisible(h) == 0)
+        {
             return 1;
         }
         let mut buf = [0u16; 80];
@@ -297,17 +300,21 @@ fn wait(title: &str) -> HWND {
         pause(30);
     }
 }
+fn current_width() -> u32 {
+    let h = find(desktop::pictures::TITLE, true);
+    if h.is_null() {
+        return VIEWER_WIDTH.load(Ordering::SeqCst);
+    }
+    unsafe { GetPropW(h, windows_sys::w!("DeskTwill.Test.Width")) as usize as u32 }
+}
 fn wait_picture(width: u32) {
     for _ in 0..100 {
-        if VIEWER_WIDTH.load(Ordering::SeqCst) == width {
+        if current_width() == width {
             return;
         }
         pause(40);
     }
-    panic!(
-        "Expected image {width}px, got {}px",
-        VIEWER_WIDTH.load(Ordering::SeqCst)
-    );
+    panic!("Expected image {width}px, got {}px", current_width());
 }
 
 fn key(h: HWND, vk: u16) {
@@ -355,7 +362,8 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     use crate::store::{Clip, Filter, Store};
     let tap = |x: i32, y: i32| {
         click(h, x * dpi / 96, y * dpi / 96);
-        pause(110);
+        // Allow the isolated desktop to paint the new controls before the next tap.
+        pause(220);
     };
     let preview = || {
         mouse(h, WM_MOUSEMOVE, 8, 8);
@@ -543,16 +551,26 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
     assert_eq!(saved.len(), 3);
     assert!(db.note(saved[1].id).unwrap().starts_with("会议室"));
     tap(36, 296);
+    pause(180);
     assert_eq!(launcher_rect(h), bounds);
+    // Each click is sent once. Wait for its observable result rather than
+    // assuming the UI and SQLite commit finish in the same frame.
+    let recording = |enabled| {
+        for _ in 0..50 {
+            let value = db.recording().unwrap();
+            if value.is_some() == enabled {
+                return value;
+            }
+            pause(40);
+        }
+        panic!("history recording did not reach enabled={enabled}");
+    };
     tap(704, 94);
-    assert!(db.recording().unwrap().is_none());
+    assert!(recording(false).is_none());
     tap(704, 94);
     preview();
     tap(578, 348);
-    let generation = db
-        .recording()
-        .unwrap()
-        .expect("history re-enabled after confirmation");
+    let generation = recording(true).expect("history re-enabled after confirmation");
     tap(36, 444);
     tap(812, 334); // Disable the history plugin while recording.
     assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
@@ -753,6 +771,52 @@ fn exercise(theme_path: &std::path::Path) {
     }
     resize_launcher(h, dpi, MAIN_WIDTH, MAIN_HEIGHT);
     println!("Verified adaptive launch size, maximize, restore and manual resize");
+    press(36, 164);
+    let calls = CALLS.load(Ordering::SeqCst);
+    press(283, 318);
+    preview();
+    key(h, VK_RETURN);
+    let timer = wait(TIMER);
+    assert!(find(MAIN, true).is_null());
+    assert_ne!(unsafe { GetForegroundWindow() }, timer);
+    trigger();
+    pause(140);
+    unsafe {
+        assert_ne!(PostMessageW(timer, WM_HOTKEY, native::ESC_ID, 0), 0);
+    }
+    wait(MAIN);
+    assert!(find(TIMER, true).is_null());
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+
+    println!("Esc cancelled the countdown without taking a frame");
+
+    // Even without a free Esc hotkey, the non-activating window must accept clicks.
+    unsafe {
+        assert_ne!(
+            RegisterHotKey(std::ptr::null_mut(), 92, MOD_NOREPEAT, VK_ESCAPE as u32),
+            0
+        );
+    }
+    press(333, 318);
+    key(h, VK_RETURN);
+    let timer = wait(TIMER);
+    let scale = unsafe { GetDpiForWindow(timer) } as i32;
+    println!(
+        "Countdown client size {:?} at {scale} DPI",
+        client_size(timer)
+    );
+    #[cfg(feature = "visual-tests")]
+    {
+        key(timer, VK_F10);
+        pause(180);
+    }
+    click(timer, 207 * scale / 96, 26 * scale / 96);
+    wait(MAIN);
+    unsafe { UnregisterHotKey(std::ptr::null_mut(), 92) };
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+
+    println!("Mouse cancellation worked while another window owned Esc");
+    press(36, 95);
     press(43, 564);
     preview();
     key(h, VK_ESCAPE);
@@ -788,39 +852,139 @@ fn exercise(theme_path: &std::path::Path) {
             pause(180);
             press(36, 95);
             assert!(prefs().sidebar_order.is_empty());
-            assert!(!prefs().plugins["viewer"]);
-            assert_eq!(prefs().plugins.values().filter(|&&on| on).count(), 3);
-            println!("Fresh profile has only the three enabled built-in tools");
+            assert_eq!(prefs().plugins.values().filter(|&&on| on).count(), 4);
+            assert!(!prefs().viewer_defaults_seen);
             press(36, 444);
-            press(812, 420);
             assert!(prefs().plugins["viewer"]);
             press(747, 420);
             preview();
-            viewer_dialog::exercise(h, dpi);
+            press(718, 158);
+            assert!(prefs().viewer_defaults_seen);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("01 远山.svg");
-            std::fs::write(&path, include_bytes!("sample/landscape.svg")).unwrap();
-            std::fs::write(
-                dir.path().join("02 图标.svg"),
-                include_bytes!("../../assets/mark.svg"),
-            )
-            .unwrap();
-            assert!(desktop::send_image(h, &path));
-            wait_picture(1200);
-            preview();
-            key(h, VK_RIGHT);
-            wait_picture(128);
-            key(h, VK_LEFT);
-            wait_picture(1200);
-            key(h, VK_R);
-            wait_picture(600);
-            key(h, VK_1);
-            pause(100);
-            key(h, VK_0);
-            pause(100);
-            key(h, VK_ESCAPE);
-            pause(160);
+            let parent = h;
+            let started = Instant::now();
+            press(784, 162);
+            let photo = wait(desktop::pictures::TITLE);
+            println!(
+                "Independent viewer visible after {:?} including test driver pauses",
+                started.elapsed()
+            );
+            let pid = PICTURE_PID.load(Ordering::SeqCst);
+            assert_ne!(pid, std::process::id());
+            assert!(desktop::pictures::owns(photo as usize, pid));
+            resize_launcher(photo, dpi, MAIN_WIDTH, MAIN_HEIGHT);
+            pause(180);
+            {
+                let h = photo;
+                let press = |x, y| {
+                    click(h, x * dpi / 96, y * dpi / 96);
+                    pause(180);
+                };
+                let preview = || {
+                    mouse(h, WM_MOUSEMOVE, 8, 8);
+                    #[cfg(feature = "visual-tests")]
+                    {
+                        pause(65);
+                        key(h, VK_F10);
+                        pause(175);
+                    }
+                };
+                preview();
+                viewer_dialog::exercise(h, dpi);
+                std::fs::write(&path, include_bytes!("sample/landscape.svg")).unwrap();
+                std::fs::write(
+                    dir.path().join("02 图标.svg"),
+                    include_bytes!("../../assets/mark.svg"),
+                )
+                .unwrap();
+                assert!(desktop::send_image(parent, &path));
+                wait_picture(1200);
+                preview();
+                key(h, VK_RIGHT);
+                wait_picture(128);
+                key(h, VK_LEFT);
+                wait_picture(1200);
+                press(537, 94);
+                press(809, 94);
+                assert!(
+                    find("保存图片副本", true).is_null(),
+                    "unchanged edits cannot be saved"
+                );
+                drag(
+                    h,
+                    &[
+                        (130 * dpi / 96, 232 * dpi / 96),
+                        (510 * dpi / 96, 426 * dpi / 96),
+                    ],
+                );
+                press(710, 307);
+                drag(
+                    h,
+                    &[
+                        (740 * dpi / 96, 370 * dpi / 96),
+                        (751 * dpi / 96, 370 * dpi / 96),
+                    ],
+                );
+                preview();
+                #[cfg(feature = "visual-tests")]
+                {
+                    resize_launcher(h, dpi, 800, 480);
+                    preview();
+                    resize_launcher(h, dpi, MAIN_WIDTH, MAIN_HEIGHT);
+                }
+                viewer_dialog::convert(parent, dpi, &path, &dir.path().join("转换结果.webp"));
+                // Switching the launcher to Home must not change the child's picture or edit.
+                click(parent, 36 * dpi / 96, 95 * dpi / 96);
+                pause(180);
+                assert!(desktop::pictures::owns(photo as usize, pid));
+                wait_picture(1200);
+                click(parent, 36 * dpi / 96, 444 * dpi / 96);
+                pause(200);
+                click(parent, 812 * dpi / 96, 420 * dpi / 96);
+                pause(300);
+                key(h, VK_ESCAPE);
+                pause(200);
+                assert!(prefs().plugins["viewer"]);
+                assert!(desktop::pictures::owns(photo as usize, pid));
+                assert!(desktop::send_image(parent, &dir.path().join("02 图标.svg")));
+                pause(200);
+                key(h, VK_ESCAPE);
+                pause(160);
+                wait_picture(1200);
+                let copy = dir.path().join("03 远山副本.png");
+                viewer_dialog::save(h, dpi, &copy);
+                let (cw, ch) = image::image_dimensions(&copy).unwrap();
+                assert!(
+                    (800..900).contains(&cw) && (380..470).contains(&ch),
+                    "unexpected crop {cw}x{ch}"
+                );
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    include_bytes!("sample/landscape.svg")
+                );
+                wait_picture(cw);
+                println!(
+                    "Saved and reopened a {cw} x {ch} PNG copy after crop, adjustments and cancellation"
+                );
+                assert!(desktop::send_image(parent, &path));
+                wait_picture(1200);
+                key(h, VK_R);
+                wait_picture(600);
+                key(h, VK_1);
+                pause(100);
+                key(h, VK_0);
+                pause(100);
+            }
+            press(36, 444);
             press(812, 420);
+            for _ in 0..60 {
+                if !prefs().plugins["viewer"] {
+                    break;
+                }
+                pause(50);
+            }
+            assert!(!desktop::pictures::owns(photo as usize, pid));
             assert!(!prefs().plugins["viewer"]);
             assert!(desktop::send_image(h, &path));
             pause(180);
@@ -961,6 +1125,14 @@ fn exercise(theme_path: &std::path::Path) {
     drop(db);
     press(36, 164);
     preview();
+    #[cfg(feature = "visual-tests")]
+    {
+        for (width, height) in [(800, 480), (1280, 864)] {
+            resize_launcher(h, dpi, width, height);
+            preview();
+        }
+        resize_launcher(h, dpi, MAIN_WIDTH, MAIN_HEIGHT);
+    }
     press(815, 510);
     preview();
     #[cfg(feature = "visual-tests")]
@@ -1054,7 +1226,8 @@ fn exercise(theme_path: &std::path::Path) {
     println!("Local plugin search, ordering, switches and data retention verified");
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
     press(36, 164);
-    click(h, 165 * dpi / 96, 190 * dpi / 96);
+    preview();
+    click(h, 165 * dpi / 96, 239 * dpi / 96);
     let overlay = wait(SHOT);
     assert!(native::aligned(overlay, AREA));
     println!(
@@ -1222,6 +1395,44 @@ fn exercise(theme_path: &std::path::Path) {
     crop((Action::Copy, 800, 460), |_| {});
     println!("Smart crop: shortcut, resize, toolbar, restore and automatic pixels verified");
     assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
+    // Run last so the extra request does not change any numbered synthetic scene.
+    press(632, 318);
+    assert!(!prefs().capture.double);
+    press(632, 318);
+    assert!(prefs().capture.double);
+    press(791, 318);
+    assert!(!prefs().capture.auto_crop);
+
+    const TIMER: &str = "DeskTwill · 截图倒计时";
+    let calls = CALLS.load(Ordering::SeqCst);
+    let outputs = OUTPUT.lock().unwrap().len();
+    press(283, 318);
+    let started = Instant::now();
+    press(370, 239);
+    wait(TIMER);
+    pause(500);
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+    let full = wait(SHOT);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(find(TIMER, true).is_null());
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls + 1);
+    assert_eq!(OUTPUT.lock().unwrap().len(), outputs);
+    key(full, VK_RETURN);
+    wait(MAIN);
+    assert_eq!(
+        OUTPUT.lock().unwrap().last(),
+        Some(&(Action::Copy, 900, 560))
+    );
+    let started = Instant::now();
+    key(h, VK_RETURN);
+    let immediate = wait(SHOT);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    key(immediate, VK_ESCAPE);
+    wait(MAIN);
+    assert_eq!(clipboard, unsafe { GetClipboardSequenceNumber() });
+    println!(
+        "Capture controls, cancellation before freeze and one-shot delayed monitor selection passed"
+    );
     println!("All modes ended, clipboard sequence unchanged");
 }
 
@@ -1768,14 +1979,30 @@ fn recording_preview() {
 #[test]
 #[ignore = "opens real GPUI windows using synthetic pixels, requires interactive Windows"]
 fn gpui_synthetic_desktop() {
+    if desktop::pictures::active() {
+        assert_eq!(desktop::test_desktop(), Some(true));
+        launch(
+            Services {
+                capture: synthetic,
+                recover,
+                publish: sink,
+                on_window: |_, _, _| Box::new(()),
+            },
+            None,
+        );
+        return;
+    }
     let settings = tempfile::tempdir().unwrap();
     let path = settings.path().join("theme.txt");
     let driver = thread::spawn(move || {
         let result = std::panic::catch_unwind(|| exercise(&path));
         for title in [
             "打开图片",
+            "保存图片副本",
+            desktop::pictures::TITLE,
             "保存录屏",
             "DeskTwill · 采集中",
+            "DeskTwill · 截图倒计时",
             "另存截图",
             "DeskTwill · 截图",
             "DeskTwill",
@@ -1784,7 +2011,7 @@ fn gpui_synthetic_desktop() {
             if !h.is_null() {
                 unsafe {
                     PostMessageW(h, WM_CLOSE, 0, 0);
-                    if title == "打开图片" {
+                    if matches!(title, "打开图片" | "保存图片副本") {
                         pause(300);
                     }
                     if title == "DeskTwill" {
@@ -1795,6 +2022,13 @@ fn gpui_synthetic_desktop() {
                             pause(180);
                         }
                         key(h, VK_X);
+                        if result.is_err() {
+                            pause(200);
+                            // If the failed flow left an edit open, accept only
+                            // this isolated test process's discard confirmation.
+                            let dpi = GetDpiForWindow(h) as i32;
+                            click(h, 570 * dpi / 96, 330 * dpi / 96);
+                        }
                     }
                 }
             }

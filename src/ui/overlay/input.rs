@@ -114,6 +114,18 @@ impl Overlay {
             if self.mode == Mode::Video && self.studio.pad.active() {
                 return;
             }
+            if k == "a" && ctrl && !shift && !mods.alt && self.mode == Mode::Shot {
+                if !e.is_held && !self.selection.dragging() && self.handle_offset.is_none() {
+                    if self.editor.has_marks() {
+                        self.error = Some("已有标注，请先撤销标注再选择全屏".into());
+                    } else {
+                        self.editor.tool = Tool::Select;
+                        self.select_monitor();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
             if k == "f5" && self.mode == Mode::Shot && !e.is_held && !self.selection.dragging() {
                 let r = self
                     .selection

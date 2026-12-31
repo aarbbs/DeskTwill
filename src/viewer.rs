@@ -1,7 +1,11 @@
-//! Local, read-only image decoding. The picker, folder browser and Windows
+//! Local image decoding and copy-only editing. The picker, folder browser and Windows
 //! registration all use the same list. No decoding on GPUI's main thread.
 mod containers;
+mod geometry;
+pub use geometry::Region;
+pub mod edit;
 mod system;
+pub use system::decoder_extensions;
 #[cfg(test)]
 mod tests;
 pub mod tiles;
@@ -24,7 +28,7 @@ pub const EXTENSIONS: &[&str] = &[
     "pam", "pnm", "qoi", "ff", "jxr", "wdp", "hdp",
 ];
 
-// Optional Windows codecs can be used manually, without advertising unsupported defaults.
+// Only advertise optional extensions reported by an installed Windows decoder.
 pub const OPTIONAL: &[&str] = &[
     "jxl", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
 ];

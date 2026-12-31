@@ -236,7 +236,7 @@ impl Settings {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(rgb(p.muted))
-                                    .child("桌面工具箱，内置截图、便签和剪贴板，可按需启用。"),
+                                    .child("桌面工具箱，内置截图、便签、剪贴板和图片工具。"),
                             ),
                     )
                     .child(btn("查看本版本更新", Op::ViewChanges, p.secondary)),

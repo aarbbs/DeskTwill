@@ -154,6 +154,8 @@ try {
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-plugin-news' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'history-capture' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'history-viewer' } | Out-Null
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
@@ -166,15 +168,17 @@ try {
     foreach ($id in 'capture','notes','clipboard') {
         if (-not $market."toggle-$id" -or -not $market."open-$id") { throw "Missing catalog controls for $id" }
     }
-    if (-not $market.'toggle-viewer' -or $market.'open-viewer') { throw 'Viewer should start off' }
-    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-viewer' } | Out-Null
+    if (-not $market.'toggle-viewer' -or -not $market.'open-viewer') { throw 'Viewer should start enabled' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'open-viewer' } | Out-Null
     $viewer = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if (-not $viewer.'viewer-open' -or -not $viewer.'viewer-defaults' -or -not $viewer.'图片查看器') { throw 'Missing viewer controls' }
+    if (-not $viewer.'viewer-open' -or -not $viewer.'viewer-defaults' -or -not $viewer.'图片工具' -or -not $viewer.'picture-window' -or -not $viewer.'conversion-select' -or -not $viewer.'conversion-save') { throw 'Missing viewer controls' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'viewer-skip-defaults' } | Out-Null
+    $viewer = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($viewer.'viewer-skip-defaults' -or -not $viewer.'viewer-defaults') { throw 'Viewer guide should be dismissible' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'plugin-back' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-viewer' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($market.'图片查看器' -or $market.'open-viewer') { throw 'Disabled viewer is still reachable' }
+    if ($market.'图片工具' -or $market.'open-viewer') { throw 'Disabled viewer is still reachable' }
     Test-DeskTwillHover 'detail-capture' $market.'detail-capture'.bounds $false
     if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes') { throw 'Unexpected plugin catalog' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
@@ -249,12 +253,33 @@ try {
     Invoke-DeskTwillTool 'click_element' @{ id = '截图' } | Out-Null
     $tools = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     $capture = $tools.capture
+    foreach ($id in 'capture-screen','双击复制','自动裁剪','滚动长图','录屏','提取文字') {
+        if (-not $tools.$id.state.enabled) { throw "Missing capture action $id" }
+    }
     if (-not $tools.'截图'.state.selected -or $tools.'tool-search' -or -not $capture.bounds -or -not $capture.state.enabled) { throw 'Unexpected capture section' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'shortcuts' } | Out-Null
     $guide = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $guide.shortcuts.state.expanded -or $guide.capture) { throw 'Shortcut guide did not open' }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.capture) { throw 'Shortcut guide did not close' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'capture-delay-10' } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'capture-delay-10'.state.selected) { throw 'Delay was not selected' }
+    Invoke-DeskTwillTool 'click_element' @{ id = $capture.id } | Out-Null
+    $timer = Wait-DeskTwillWindow 'countdown' $true
+    Invoke-DeskTwillTool 'select_app' @{ target_id = $timer.target_id } | Out-Null
+    $cancel = (Invoke-DeskTwillTool 'get_ui_tree').nodes.'cancel-countdown'
+    $clock = (Invoke-DeskTwillTool 'execute_app_command' @{ name = 'render_preview'; arguments = @{} }).result.output
+    "Countdown $($clock.path) $($clock.width)x$($clock.height) cancel at $($cancel.bounds | ConvertTo-Json -Compress)"
+    if (-not $cancel.state.enabled -or $cancel.bounds.x -lt 0 -or $cancel.bounds.y -lt 0 -or
+        ($cancel.bounds.x + $cancel.bounds.width) -gt $clock.width -or
+        ($cancel.bounds.y + $cancel.bounds.height) -gt $clock.height) { throw 'Countdown cancel action outside the window' }
+    try { Invoke-DeskTwillTool 'click_element' @{ id = $cancel.id } | Out-Null }
+    catch {
+        if ($_.Exception.Message -notmatch 'closed the connection|no longer available') { throw }
+    }
+    Wait-DeskTwillWindow 'countdown' $false
+    Invoke-DeskTwillTool 'select_app' @{ target_id = $launcher.target_id } | Out-Null
+    if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.'capture-delay-0'.state.selected) { throw 'Delay was not reset' }
     Invoke-DeskTwillTool 'click_element' @{ id = $capture.id } | Out-Null
     $overlay = Wait-DeskTwillWindow 'overlay' $true
     if ($overlay.pid -ne $launcher.pid) { throw 'Unexpected overlay owner' }
@@ -347,7 +372,15 @@ try {
     $back = Wait-DeskTwillWindow 'launcher' $true
     if ($back.target_id -ne $launcher.target_id) { throw 'Launcher was replaced' }
     if (-not (Invoke-DeskTwillTool 'get_ui_tree').nodes.capture) { throw 'No launcher controls after Escape' }
-    'MCP click, window selection, drag and Escape passed'
+    Invoke-DeskTwillTool 'click_element' @{ id = 'capture' } | Out-Null
+    $overlay = Wait-DeskTwillWindow 'overlay' $true
+    Invoke-DeskTwillTool 'select_app' @{ target_id = $overlay.target_id } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'ctrl-a' } | Out-Null
+    if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'selection-size'.label -ne '1000 × 680 px') {
+        throw 'Ctrl+A did not select the whole synthetic monitor'
+    }
+    Close-DeskTwillPopup 'overlay'
+    'MCP click, window selection, drag, Escape and full monitor passed'
 } finally {
     $requests.Close()
     if (-not $worker.WaitForExit(15000)) { $worker.Kill(); throw 'Worker did not exit' }

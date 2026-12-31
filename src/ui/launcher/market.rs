@@ -26,6 +26,9 @@ impl Plugin {
 }
 
 impl Market {
+    pub(super) fn image_error(&mut self, message: Option<&'static str>) {
+        self.error = message;
+    }
     pub(super) fn news(&self, prefs: &Options) -> Option<String> {
         let unread = plugins::CATALOG.iter().filter(|p| p.unread(prefs)).count();
         (unread > 0).then(|| format!("{unread} 项插件动态"))
@@ -45,7 +48,7 @@ enum Action {
 
 impl Launcher {
     pub(super) fn viewer_disabled(&mut self) {
-        self.market.error = Some("图片查看器已停用。请先启用插件，再重新打开图片。");
+        self.market.error = Some("图片工具已停用。请先启用插件，再重新打开图片。");
     }
     pub(super) fn enter_market(&mut self) {
         self.market.scroll.set_offset(Default::default());
@@ -93,6 +96,14 @@ impl Launcher {
         match action {
             Action::History => self.show_history(plugin, cx)?,
             Action::Open => self.open_entry(plugin, Section::Market, w, cx),
+            Action::Toggle(false) if plugin.section == Section::Viewer && self.busy => {
+                self.market.error = Some("请先完成正在进行的操作。");
+            }
+            Action::Toggle(false)
+                if plugin.section == Section::Viewer && self.close_before_disabling() =>
+            {
+                self.market.error = Some("关闭看图窗口后将停用图片工具。");
+            }
             Action::Toggle(enabled) => self.set_plugin_enabled(plugin, enabled, cx)?,
         }
         Ok(())
@@ -297,6 +308,10 @@ mod tests {
         let mut prefs = Options::default();
         let market = Market::default();
         prefs.plugins.remove(plugins::CLIPS.id);
+        assert_eq!(market.news(&prefs).as_deref(), Some("3 项插件动态"));
+        prefs
+            .plugin_seen
+            .insert(plugins::CAPTURE.id.into(), plugins::CAPTURE.version.into());
         assert_eq!(market.news(&prefs).as_deref(), Some("2 项插件动态"));
         prefs
             .plugin_seen

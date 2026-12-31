@@ -202,6 +202,10 @@ fn run(h: HWND, path: PathBuf) {
         }
         assert_eq!(SHOT.load(Ordering::SeqCst), 0, "no frame for {id}");
     }
+    if path.file_name().is_some_and(|n| n == "earth.jpg") {
+        crate::viewer::edit::check_large_export(&path).unwrap();
+        println!("EXPORT peak_working_set={}", memory().1);
+    }
 }
 
 #[test]
@@ -212,6 +216,7 @@ fn large_files() {
     let db = crate::store::Store::open(settings.path()).unwrap();
     options::Options {
         onboarded: true,
+        viewer_defaults_seen: true,
         plugins: [(String::from("viewer"), true)].into(),
         closing: options::Closing::Exit,
         manual_only: true,
@@ -221,7 +226,7 @@ fn large_files() {
     .unwrap();
     drop(db);
     let driver = thread::spawn(move || {
-        let h = wait("DeskTwill");
+        let h = wait(desktop::pictures::TITLE);
         let result = std::panic::catch_unwind(|| run(h, file));
         unsafe {
             PostMessageW(h, WM_CLOSE, 0, 0);

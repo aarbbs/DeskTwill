@@ -994,6 +994,7 @@ impl Launcher {
             }
         }
         self.guide = false;
+        self.shot_delay = 0;
         w.focus(&self.focus, cx);
         if matches!(cmd, Command::Back)
             && self.library.section == Section::Market
@@ -1008,9 +1009,6 @@ impl Launcher {
             self.prompt = Some(Prompt::Confirm);
         }
         if previous != self.library.section {
-            if previous == Section::Viewer {
-                self.viewer.clear(cx);
-            }
             self.library.return_to = Section::Home;
         }
         if !failed && matches!(cmd, Command::Go(Section::Market)) {
