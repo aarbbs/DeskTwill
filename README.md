@@ -1,6 +1,6 @@
-# DeskTwill
+# <img src="assets/mark.svg" width="36" height="36" alt=""> DeskTwill
 
-Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标注、滚动长图、录屏和本地文字识别，截图、便签和剪贴板默认启用，可分别关闭。
+Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。提供本地图片查看、截图标注、滚动长图、录屏、文字识别、便签和剪贴板历史。内置功能从插件市场统一管理。
 
 **当前处于测试开发阶段。** Release 用于分发可测试的构建，后续版本可能更改数据格式和插件接口，不保证向后兼容。
 
@@ -8,11 +8,21 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 
 | 首页 | 设置 |
 | --- | --- |
-| ![浅色首页](docs/screenshots/launcher-light.png) | ![主窗口中的设置](docs/screenshots/settings.png) |
+| ![宽屏首页](docs/screenshots/launcher-wide.png) | ![主窗口中的设置](docs/screenshots/settings.png) |
 
 ## 快速上手
 
-构建后运行 `dist\DeskTwill.exe`。首次启动会询问是否随 Windows 启动、是否记录剪贴板以及保留条数。登录启动和剪贴板记录默认关闭。程序启动时注册托盘图标，右键可打开便签、剪贴板历史、设置或退出程序。
+构建后运行 `dist\DeskTwill.exe`。单文件运行，无需安装。首次启动可选择登录启动、剪贴板记录与保留条数，也可选择启用[图片查看器](docs/guide.md#图片查看器)并打开 Windows 默认应用设置。登录启动和剪贴板记录默认关闭。程序启动时注册托盘图标，右键可打开便签、剪贴板历史、设置或退出程序。
+
+### 用 DeskTwill 看图
+
+已完成引导的用户可从「插件市场 → 图片查看器」启用。点击「打开图片」或拖入一张图片，按左右键切换，滚轮围绕鼠标位置缩放，拖动平移，`R` 旋转，`F11` 全屏。点击「设置默认应用」后在 Windows 中自行选择关联格式。建议先把 EXE 放到固定目录。
+
+[超大图模式](docs/guide.md#浏览超大图)可按当前可见范围调入细节，支持 JPEG、非交错静态 PNG 及 Windows 可解码的 BMP 和 TIFF。单边上限 65535 像素，总计最多 7.68 亿像素。其他格式继续使用各自的常规限制。
+
+![图片查看器](docs/screenshots/viewer.png)
+
+### 常用快捷键
 
 | 操作 | 默认快捷键 |
 | --- | --- |
@@ -29,7 +39,7 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 
 点击底栏左侧版本号可离线查看[本版本更新](docs/screenshots/release-notes.png)。底栏还显示插件启用数量、剪贴板记录状态和更新通道。点击左下角「设置」进入设置页，在「常规」中切换[深色主题](docs/screenshots/launcher-dark.png)。点击左侧导航切换页面。在设置页可按 `Esc` 或 `Alt+←` 返回原页面。
 
-[首页](docs/screenshots/launcher-light.png)以小卡片显示全部已启用的插件，键帽旁标明「全局」或「应用内」。点击搜索框或按 `Ctrl+F` 后可按名称或用途[搜索](docs/screenshots/home-search.png)。左侧「截图」集中提供截图、长图、录屏和提取文字。侧栏显示前 4 个未隐藏的插件。在[设置 → 侧栏](docs/screenshots/settings-sidebar.png)拖动手柄或点击箭头排序，拖动时越靠近列表上下边缘，滚动越快。各插件的快捷键和偏好在插件页右上角「插件设置」中调整。
+[首页](docs/screenshots/launcher-light.png)按窗口宽度排布已启用的工具，键帽旁标明「全局」或「应用内」。点击搜索框或按 `Ctrl+F` 后可按名称或用途[搜索](docs/screenshots/home-search.png)。左侧「截图」集中提供截图、长图、录屏和提取文字。侧栏显示前 4 个未隐藏的插件。在[设置 → 侧栏](docs/screenshots/settings-sidebar.png)拖动手柄或点击箭头排序，拖动时越靠近列表上下边缘，滚动越快。各插件的快捷键和偏好在插件页右上角「插件设置」中调整。
 
 在[插件市场](docs/guide.md#插件市场)里可以选择启用哪些功能。所有插件都已内置，随 DeskTwill 更新。每个插件都有自己的版本号，首页提示新动态，点击插件卡片的[更新日志](docs/screenshots/plugin-history.png)即可查看本机保存的说明。
 
@@ -41,11 +51,11 @@ Windows x64 桌面效率工具，使用 Rust 和 GPUI 构建。支持截图标�
 
 [工具选型与容量规则](docs/tool-architecture.md) · [本机性能对照与自查库](docs/performance.md)
 
-使用 `./build.ps1 -Benchmark` 复测剪贴板历史。开发时可用 `./build.ps1 -SeedPreview` 创建独立的 10000 条自查库，已有同名库时拒绝覆盖。退出程序后运行 `./dist/DeskTwill.exe --preview` 可进入自查库。直接启动使用常规配置。
+使用 `./build.ps1 -Benchmark` 复测剪贴板历史、图片解码和智能裁剪。开发时可用 `./build.ps1 -SeedPreview` 创建独立的 10000 条自查库，已有同名库时拒绝覆盖。退出程序后运行 `./dist/DeskTwill.exe --preview` 可进入自查库。直接启动使用常规配置。
 
 > 常规检查直接在当前桌面运行，无可见测试窗口。成品启动和自绘色卡在首次显示前定位到主屏工作区左上角，距左、上边缘各 8 个物理像素，宽高均控制在工作区的 40% 以内，不抢焦点。全程避开屏幕中间区域。详见[项目开发规则](AGENTS.md)。
 
-项目使用 Rust 和 Cargo 1.101.0、rustup 1.29.4、GPUI 和 gpui_platform 0.3.0。需要 MSVC x64 C++ 构建工具和 Windows SDK。脚本在项目目录准备 rustup，不修改系统安装。录屏使用内嵌的 FFmpeg 9.1，构建时校验下载包的 SHA-256，使用时无需安装或联网。详见[构建来源和分发说明](docs/ffmpeg.md)。首次构建需下载依赖。脚本将 Cargo、rustup 和临时文件放在项目内 `.local`，结束后恢复进程环境。
+项目使用 Rust 和 Cargo 1.101.0、rustup 1.29.4、GPUI 和 gpui_platform 0.3.0。需要 MSVC x64 C++ 构建工具和 Windows SDK。脚本在项目目录准备 rustup，不修改系统安装。录屏与部分图片格式使用内嵌的 FFmpeg 9.1，构建时校验下载包的 SHA-256，使用时无需安装或联网。详见[构建来源和分发说明](docs/ffmpeg.md)。首次构建需下载依赖。脚本将 Cargo、rustup 和临时文件放在项目内 `.local`，结束后恢复进程环境。
 
 ```powershell
 # 在线核对工具链与最新稳定版，更新和发布前运行
@@ -57,8 +67,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Check
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Smoke
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Previews
 
+# 如果现有成品被占用，构建并验证 dist\side-by-side\DeskTwill.exe
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Check -SideBySide
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.ps1 -SideBySide
+
+# 可选的真实大图测试。首次准备会下载约 212 MiB 的 NASA 样本。
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-viewer-benchmark.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -ViewerBenchmark
+# 在 96 DPI 测试环境中独立核对 1:1 画面的 RGB 像素
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-viewer-pixels.ps1
+
 # 在隔离桌面直接验证录屏工具条、暂停、音轨、键帽、回放和另存对话框
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -VideoPreview
+
+# 原成品被占用时，可另存到 dist\side-by-side\DeskTwill.exe 并单独检查
+.\build.ps1 -Check -SideBySide
+.\scripts\check-launch.ps1 -SideBySide
 
 # 单独验证左上角的自绘色卡取帧
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Foreground
@@ -87,7 +111,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-launch.p
 | [src/ui/launcher](src/ui/launcher/) | 主窗口、插件市场、内置插件、引导和设置 |
 | [src/ui/launcher/plugins](src/ui/launcher/plugins/) | 各功能的 Rust 插件定义、设置页、快捷键和授权 |
 | [src/ui/overlay](src/ui/overlay/) | 选区、工具栏、录制控制和预览 |
-| [assets](assets/) | 图标、界面资源及 Windows 版本信息 |
+| [assets](assets/) | 图标、界面资源及 Windows 版本信息。更新 [mark.svg](assets/mark.svg) 后使用 `cargo run --release --locked --example brand` 重新生成各尺寸的 EXE 与托盘图标 |
 | [scripts](scripts/) | 工具链核对、测试桌面与启动检查 |
 | [mcp](mcp/) | 可选的 GPUI 界面自动化工作区 |
 | [docs](docs/) | 使用指南、界面示例与验证记录 |

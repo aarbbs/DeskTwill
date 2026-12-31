@@ -1,3 +1,4 @@
+mod associations;
 mod caret;
 mod desktop;
 mod icons;
@@ -250,7 +251,10 @@ fn launcher_scales_with_logical_workspace_and_caps_large_displays() {
 
 fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
     native::init();
-    if desktop::existing(startup()) {
+    let image = (!desktop::isolated())
+        .then(|| associations::IMAGES.argument(std::env::args_os().skip(1)))
+        .flatten();
+    if desktop::existing(startup(), image.as_deref()) {
         return;
     }
     gpui_platform::application().run(move |cx: &mut App| {
@@ -334,7 +338,10 @@ fn launch(services: Services, data_dir: Option<std::path::PathBuf>) {
                     cx.quit();
                     return;
                 }
-                view.ready(hidden, w, cx)
+                view.ready(hidden, w, cx);
+                if let Some(path) = image {
+                    view.queue_image(path, cx);
+                }
             });
             while events.recv().await.is_ok() {
                 if main.update(cx, |view, w, cx| view.start(w, cx)).is_err() {

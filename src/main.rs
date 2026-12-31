@@ -17,6 +17,7 @@ mod selection;
 mod store;
 mod ui;
 mod video;
+mod viewer;
 fn main() {
     ui::run();
 }

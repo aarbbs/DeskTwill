@@ -1,11 +1,13 @@
 [CmdletBinding()]
-param([switch]$Benchmark, [switch]$SeedPreview, [switch]$Check, [switch]$Smoke, [switch]$Previews, [switch]$VideoPreview, [string]$TestDesktop, [switch]$Foreground)
+param([switch]$ViewerBenchmark, [switch]$Benchmark, [switch]$SeedPreview, [switch]$Check, [switch]$Smoke, [switch]$Previews, [switch]$VideoPreview, [string]$TestDesktop, [switch]$Foreground, [switch]$SideBySide)
 
 # Only set process-local paths. Restore the caller's environment on every exit.
 $ErrorActionPreference = 'Stop'
 $surfaceTest = 'capture::content::allowed_window_surface'
 $suite = $Check -or $Smoke -or $Previews
-$extended = $Smoke -or $Previews -or $VideoPreview
+$extended = $Smoke -or $Previews -or $VideoPreview -or $ViewerBenchmark
+$viewerTest = 'ui::smoke::viewer_benchmark::large_files'
+if ($ViewerBenchmark -and ($suite -or $Foreground -or $Benchmark -or $SeedPreview -or $VideoPreview)) { throw 'Run -ViewerBenchmark separately' }
 $videoTest = 'ui::smoke::recording_preview'
 if ($VideoPreview -and ($suite -or $Foreground -or $Benchmark -or $SeedPreview)) { throw 'Run -VideoPreview separately' }
 if ($extended -or $Foreground -or $TestDesktop) {
@@ -64,11 +66,28 @@ try {
         Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"store::lab::$case",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
         if (-not ($result -match '^test result: ok\. 1 passed;')) { throw "Expected one completed $case" }
         if ($Benchmark) {
+            Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill','viewer::tests::benchmark_viewer','--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable viewerResult
+            if (-not ($viewerResult -match '^test result: ok\. 1 passed;')) { throw 'Expected one completed viewer benchmark' }
             # Give each resolution a process-cold first call.
             foreach ($size in '1080p','4k') {
                 Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill',"capture::detect::samples::benchmark_$size",'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable cropResult
                 if (-not ($cropResult -match '^test result: ok\. 1 passed;')) { throw "Expected one $size smart crop benchmark" }
             }
+        }
+        return
+    }
+    if ($ViewerBenchmark) {
+        if ($TestDesktop) {
+            New-Item -ItemType Directory -Force -Path '.local\previews' | Out-Null
+            $files = @(Get-ChildItem -LiteralPath '.local\tile-lab' -File | Where-Object { $_.Extension -in '.jpg','.png','.bmp','.tif','.tiff','.jpeg' } | Sort-Object Name)
+            if (!$files.Count) { throw 'Place benchmark photos in .local\tile-lab first' }
+            foreach ($file in $files) {
+                $env:DESKTWILL_VIEWER_SAMPLE = $file.FullName
+                Invoke-DeskTwillBuildTool cargo @('test','--release','--locked','--bin','desktwill','--features','visual-tests',$viewerTest,'--','--ignored','--exact','--nocapture','--test-threads=1') | Tee-Object -Variable result
+                if (-not ($result -match '^test result: ok\. 1 passed;')) { throw "Viewer benchmark failed: $file" }
+            }
+        } else {
+            [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, '-ViewerBenchmark')
         }
         return
     }
@@ -88,7 +107,7 @@ try {
         if ($Previews) { $features = @('--features','visual-tests') }
         Write-Output "Running extended tests on $TestDesktop (non-input desktop)"
         Invoke-DeskTwillBuildTool cargo (@('test','--release','--locked') + $features +
-            @('--','--ignored','--nocapture','--test-threads=1','--skip',$videoTest,'--skip',$surfaceTest,'--skip','store::lab::','--skip','capture::detect::samples::benchmark')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
+            @('--','--ignored','--nocapture','--test-threads=1','--skip',$videoTest,'--skip',$viewerTest,'--skip',$surfaceTest,'--skip','viewer::tests::benchmark_viewer','--skip','store::lab::','--skip','capture::detect::samples::benchmark')) | Tee-Object -FilePath (Join-Path $cache 'extended-tests.log')
         return
     }
     Invoke-DeskTwillBuildTool rustc @('-Vv')
@@ -123,9 +142,11 @@ try {
         if (-not $suite) { return }
     }
     Invoke-DeskTwillBuildTool cargo @('build','--release','--locked')
-    New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
-    Copy-Item -LiteralPath 'target\release\desktwill.exe' -Destination 'dist\DeskTwill.exe' -Force
-    Get-FileHash -Algorithm SHA256 -LiteralPath 'dist\DeskTwill.exe'
+    $packageDir = if ($SideBySide) { 'dist\side-by-side' } else { 'dist' }
+    New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+    $package = Join-Path $packageDir 'DeskTwill.exe'
+    Copy-Item -LiteralPath 'target\release\desktwill.exe' -Destination $package -Force
+    Get-FileHash -Algorithm SHA256 -LiteralPath $package
 }
 finally {
     if ($ownsTestMutex) { $testMutex.ReleaseMutex() }

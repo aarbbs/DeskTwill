@@ -4,6 +4,14 @@ use gpui::{Svg, prelude::*, px, rgb, svg};
 #[derive(Clone, Copy)]
 pub enum Icon {
     Home,
+    Picture,
+    Fullscreen,
+    Rotate,
+    Previous,
+    Next,
+    Minus,
+    Fit,
+    Folder,
     Grid,
     Settings,
     Search,
@@ -55,6 +63,18 @@ pub enum Icon {
 
 pub fn icon(glyph: Icon, size: f32, color: u32) -> Svg {
     let d = match glyph {
+        Icon::Fullscreen => "M9 4H4V9M15 4H20V9M4 15V20H9M20 15V20H15",
+        Icon::Rotate => "M5 8A8 8 0 1 0 12 4H5M9 1L5 4L9 7M9 11H15V16H9Z",
+        Icon::Picture => {
+            "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM3 16L8 11L13 16L16 13L21 18M14 9a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0"
+        }
+        Icon::Previous => "M15 5L8 12L15 19",
+        Icon::Next => "M9 5L16 12L9 19",
+        Icon::Minus => "M5 12H19",
+        Icon::Fit => "M8 4H3V9M16 4H21V9M3 15V20H8M21 15V20H16M7 9H17V15H7Z",
+        Icon::Folder => {
+            "M3 17V6Q3 4 5 4H10L13 7H19Q21 7 21 9V10M3 18L5 11H22L20 18Q19.7 20 18 20H5Q3 20 3 18Z"
+        }
         Icon::Home => "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1z",
         Icon::Grid => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
         Icon::Settings => {

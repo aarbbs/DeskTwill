@@ -8,6 +8,10 @@ DeskTwill 在单个可执行文件中包含 [Gyan 的 FFmpeg 9.1 Essentials Wind
 - 仅嵌入归档中的 ffmpeg.exe 和 LICENSE 两个压缩条目。启动录制时解压到本段专用临时目录，额外占用约 106 MiB。结束预览后随本段临时文件释放。启动 DeskTwill、截图和普通文字处理不会解压或启动编码器。
 - 升级时同时更新版本和摘要，核对压缩条目、许可证及编解码选项。运行 `scripts/check-toolchains.ps1` 和 `build.ps1 -Previews`，检查有声和无声样例、帧率、硬件探测、软件回退、导出和预览。
 
+## 本地图片解码
+
+图片查看器在 Windows 无法解码非分块 HEIC、HEIF、AVIF 时尝试使用内置 FFmpeg。PSD 和 JPEG 2000 直接使用内置 FFmpeg。首次用到时在临时目录解压程序和许可，离开工具页后释放。每张图启动一次进程，只读取本地文件，使用固定的封装格式和首画面，像素通过有大小限制的管道传回。20 秒超时即停止解码。
+
 ## 本机验证
 
 - `build.ps1 -VideoPreview` 在隔离桌面操作录制面板、暂停、静音、预览、跳转和格式选择。用模拟键态和静音音轨得到的 360 × 200 样片有 162 帧，60 fps。[解码首帧](screenshots/recording-comparison.png)能看到 Ctrl + S、指针和点击环。用 FFmpeg 的 `streamhash` 分别核对 MP4 和 MKV，解码后的视频和音频散列均一致。测试不读取用户桌面、真实按键或麦克风。

@@ -1,3 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-  <path fill="#fff" d="M9 6h7.5a10 10 0 1 1 0 20H6l2.1-4.4h8.4a5.6 5.6 0 1 0 0-11.2H6.9zM10.8 12.5h5L12.4 19.5h-5z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="ink" x2=".9" y2="1">
+      <stop stop-color="#147e79"/>
+      <stop offset="1" stop-color="#06373f"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="0" y2="1">
+      <stop stop-color="#45b69f"/>
+      <stop offset="1" stop-color="#95f5cf"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#ink)"/>
+  <path d="M14 12h18a20 20 0 0 1 0 40H14l10-10h8a10 10 0 0 0 0-20h-8z" fill="#f5fffc"/>
+  <path d="m14 12 10 10v15L14 47z" fill="url(#fold)"/>
+  <path d="m28 26 6 6-6 6z" fill="#8ceaca"/>
 </svg>

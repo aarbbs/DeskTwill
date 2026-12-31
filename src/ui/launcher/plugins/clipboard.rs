@@ -12,7 +12,7 @@ pub(in crate::ui::launcher) static CLIPS: Plugin = Plugin {
     id: "clipboard",
     version: "1.3.0",
     title: "剪贴板",
-    description: "查找和复用文字、图片。记录内容需单独授权。",
+    description: "查找和复用文字、图片，记录前需授权。",
     change: Some(Change {
         published: "2026-12-30",
         summary: "识别代码语言、链接和图片格式。敏感内容默认隐藏，验证码和密码仅在内存中暂存。",

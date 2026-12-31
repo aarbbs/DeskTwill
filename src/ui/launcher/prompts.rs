@@ -6,24 +6,24 @@ pub(super) type Confirmation = (String, String, String, bool);
 
 const RELEASE_NOTES: [(Icon, &str, &str); 4] = [
     (
+        Icon::Picture,
+        "图片查看器",
+        "在插件市场启用后，可打开本机图片和动图，按左右键浏览同一文件夹。",
+    ),
+    (
+        Icon::Folder,
+        "默认看图应用",
+        "从查看器进入 Windows 设置，按文件类型选择 DeskTwill。",
+    ),
+    (
+        Icon::Home,
+        "工具首页",
+        "全新图标与浅色、深色主题。宽窗口展开侧栏，窄窗口保留更多操作空间。",
+    ),
+    (
         Icon::Grid,
-        "插件与快捷键",
-        "首次启动按截图、便签、剪贴板的顺序启用工具。可在侧栏设置中重新排序。",
-    ),
-    (
-        Icon::Note,
-        "便签",
-        "支持自动保存、搜索和置顶，停用后保留本机内容。",
-    ),
-    (
-        Icon::History,
-        "剪贴板",
-        "文字和图片分别设置保留条数，不限制历史总占用。记录内容需单独开启。",
-    ),
-    (
-        Icon::Refresh,
-        "程序更新",
-        "支持后台下载、手动确认安装。下载线路和代理统一在「更新与关于」中设置。",
+        "插件市场",
+        "按需启用工具。停用插件仍保留本机内容和设置。",
     ),
 ];
 
@@ -31,7 +31,7 @@ const RELEASE_NOTES: [(Icon, &str, &str); 4] = [
 fn bundled_notes_match_the_release() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.8.0",
+        "0.9.0",
         "请同步更新 RELEASE_NOTES 和版本号"
     );
 }
@@ -41,6 +41,7 @@ pub(super) enum Prompt {
     Changes,
     Confirm,
     Welcome {
+        viewer: bool,
         login: bool,
         record: bool,
         limit: i64,
@@ -52,6 +53,7 @@ pub(super) enum Prompt {
 }
 #[derive(Clone, Copy)]
 enum Choice {
+    Viewer,
     Login,
     Record,
     Limit(i64),
@@ -145,6 +147,7 @@ impl Launcher {
         cx: &Context<Launcher>,
     ) -> gpui::Stateful<Div> {
         let slot = match action {
+            Choice::Viewer => 8,
             Choice::Login | Choice::Remember => 0,
             Choice::Record | Choice::Exit => 1,
             Choice::Limit(n) => 2 + LIMITS.iter().position(|(limit, _)| *limit == n).unwrap(),
@@ -259,6 +262,7 @@ impl Launcher {
         }
         self.apply_options(prefs, cx)?;
         self.prompt = plugins::pending(&self.prefs).map(|p| Prompt::Welcome {
+            viewer: false,
             login,
             record: (p.current)(&self.library),
             limit,
@@ -350,6 +354,9 @@ impl Launcher {
             return;
         }
         match (&mut self.prompt, choice) {
+            (Some(Prompt::Welcome { viewer, .. }), Choice::Viewer) if !self.prefs.onboarded => {
+                *viewer = !*viewer
+            }
             (Some(Prompt::Welcome { login, .. }), Choice::Login) => *login = !*login,
             (Some(Prompt::Welcome { record, .. }), Choice::Record) => *record = !*record,
             (Some(Prompt::Welcome { limit, remove, .. }), Choice::Limit(n)) => {
@@ -363,6 +370,7 @@ impl Launcher {
             }
             (
                 Some(Prompt::Welcome {
+                    viewer,
                     login,
                     record,
                     limit,
@@ -370,9 +378,18 @@ impl Launcher {
                 }),
                 Choice::Accept,
             ) => {
+                let configure = *viewer && !self.prefs.onboarded;
                 let values = (*login, *record, *limit, *remove);
                 if let Err(e) = self.finish_setup(values.0, values.1, values.2, values.3, cx) {
                     self.prompt_error = Some(e.to_string())
+                } else if configure {
+                    if self.set_plugin_enabled(&plugins::VIEWER, true, cx).is_ok() {
+                        self.open_entry(&plugins::VIEWER, Section::Home, w, cx);
+                        self.configure_viewer(cx);
+                    } else {
+                        self.failed = true;
+                        self.message = Some("无法保存图片查看器设置，请到插件市场重试。".into());
+                    }
                 }
             }
             (Some(Prompt::Close { remember }), Choice::Remember) => *remember = !*remember,
@@ -416,6 +433,11 @@ impl Launcher {
                     (Some(Prompt::Changes), _) => &[6, 3],
                     (Some(Prompt::Confirm), _) => &[6, 7, 3],
                     (Some(Prompt::Close { .. }), _) => &[0, 1, 2, 3],
+                    (_, None) if !self.prefs.onboarded => &[0, 8, 6, 7],
+                    (_, Some(p)) if !self.prefs.onboarded && p.scope == plugins::HISTORY.scope => {
+                        &[0, 1, 2, 3, 4, 5, 8, 6, 7]
+                    }
+                    (_, _) if !self.prefs.onboarded => &[0, 1, 8, 6, 7],
                     (_, None) => &[0, 6, 7],
                     (_, Some(p)) if p.scope != plugins::HISTORY.scope => &[0, 1, 6, 7],
                     _ => &[0, 1, 2, 3, 4, 5, 6, 7],
@@ -586,6 +608,7 @@ impl Launcher {
                     )
             }
             Prompt::Welcome {
+                viewer,
                 login,
                 record,
                 limit,
@@ -620,7 +643,7 @@ impl Launcher {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(px(20.))
                                             .line_height(px(27.))
-                                            .child(if history { "启动与剪贴板设置" } else { "启动设置" }),
+                                            .child(if self.prefs.onboarded { "插件权限" } else { "欢迎使用 DeskTwill" }),
                                     )
                                     .child(
                                         div()
@@ -633,7 +656,7 @@ impl Launcher {
                                             .child(if trimming {
                                                 format!("确认后将删除最早的 {remove} 条文字记录，便签不受影响。")
                                             } else {
-                                                "可在常规设置和剪贴板插件中更改".into()
+                                                "随时可以在设置和插件市场中更改".into()
                                             }),
                                     ),
                             ),
@@ -674,6 +697,14 @@ impl Launcher {
                                         )
                                         .child(counts),
                                 )
+                            })
+                            .when(!self.prefs.onboarded, |g| {
+                                g.child(line()).child(row(
+                                    "启用图片查看器并设置默认应用",
+                                    "确认后打开 Windows 设置，由你选择用 DeskTwill 打开的图片格式。",
+                                    viewer,
+                                    Choice::Viewer,
+                                ))
                             }),
                     )
                     .when_some(self.prompt_error.clone(), |s, e| {

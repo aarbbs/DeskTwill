@@ -20,7 +20,7 @@ $rust = [regex]::Match($stable, '\[pkg\.rust\]\s+version = "([0-9.]+)').Groups[1
 Test-DeskTwillVersion 'Rust/Cargo' (Get-DeskTwillPin 'rust-toolchain.toml' 'channel = "([^"]+)"') $rust
 $manager = Get-DeskTwillUpstreamText 'https://static.rust-lang.org/rustup/release-stable.toml'
 Test-DeskTwillVersion 'rustup' (Get-DeskTwillPin 'scripts/toolchain.ps1' "version = '([^']+)'") ([regex]::Match($manager,"(?m)^version = '([^']+)'").Groups[1].Value)
-foreach ($crate in @('gpui','gpui_platform','embed-resource','zip','sha2','flate2')) {
+foreach ($crate in @('gpui','gpui_platform','embed-resource','zip','sha2','flate2','image','png','resvg')) {
     $path = if ($crate.Length -eq 3) { '3/' + $crate.Substring(0,1) + '/' + $crate }
     else { $crate.Substring(0,2) + '/' + $crate.Substring(2,2) + '/' + $crate }
     $index = Get-DeskTwillUpstreamText "https://index.crates.io/$path"
@@ -30,6 +30,13 @@ foreach ($crate in @('gpui','gpui_platform','embed-resource','zip','sha2','flate
     foreach ($lock in @('Cargo.lock','mcp/Cargo.lock')) {
         if ($lock -eq 'mcp/Cargo.lock' -and $crate -eq 'embed-resource') { continue }
         $pin = Get-DeskTwillPin $lock ('name = "' + $crate + '"\s+version = "([^"]+)"')
+        if ($crate -eq 'resvg') {
+            # GPUI pins a separate renderer. Verify our direct dependency.
+            $manifest = $lock.Replace('Cargo.lock','Cargo.toml')
+            $pin = Get-DeskTwillPin $manifest 'resvg = \{ version = "=([^"]+)"'
+            $locked = Get-DeskTwillPin $lock '"resvg ([0-9.]+)"'
+            Test-DeskTwillVersion "$manifest resvg" $pin $locked
+        }
         Test-DeskTwillVersion "$lock $crate" $pin $latest
     }
 }

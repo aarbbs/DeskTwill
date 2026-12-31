@@ -14,6 +14,7 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 
 mod codec;
+pub(crate) use codec::unpack as unpack_ffmpeg;
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub enum Rate {

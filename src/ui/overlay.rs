@@ -437,7 +437,10 @@ impl Overlay {
                 .unwrap();
         }
         #[cfg(all(test, feature = "visual-tests"))]
-        if rect == super::sample::CARD || self.snap.scene.blocked(rect) {
+        // A later auto-crop case exports the same card without marks.
+        // Keep the annotated frame paired with its own PNG for the pixel comparison.
+        if (rect == super::sample::CARD && self.editor.has_marks()) || self.snap.scene.blocked(rect)
+        {
             w.render_to_image()
                 .unwrap()
                 .save(if rect == super::sample::CARD {

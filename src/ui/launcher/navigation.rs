@@ -592,7 +592,7 @@ impl Launcher {
         }
     }
 
-    fn home_card(&self, entry: Entry, cx: &Context<Self>) -> Div {
+    fn home_card(&self, entry: Entry, compact: bool, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let (color, bg) = entry.colors(p);
         let capture = entry.id == plugins::CAPTURE.id;
@@ -604,54 +604,45 @@ impl Launcher {
                 .shortcut
                 .map(|(slot, _)| self.prefs.keys[slot].as_str())
         };
-        let mut header = div()
+        let header = div()
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(
                 div()
-                    .size(px(34.))
-                    .flex_none()
-                    .rounded(px(CONTROL_RADIUS))
+                    .size(px(40.))
+                    .rounded(px(10.))
                     .bg(rgb(bg))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(entry.icon, 20., color)),
+                    .child(icon(entry.icon, 23., color)),
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(16.))
+                    .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(entry.home_name()),
-            );
-        header = header
-            .child(div().flex_1())
+            )
+            .child(icon(Icon::Next, 16., p.muted));
+        let hints = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(rgb(p.muted))
             .when_some(shortcut, |s, key| {
-                s.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(7.))
-                        .text_size(px(12.))
-                        .text_color(rgb(if capture { p.accent } else { p.muted }))
-                        .child(scope)
-                        .child(
-                            compact_keycap(key, p)
-                                .when(capture, |s| s.bg(rgb(p.stage)).text_color(rgb(p.accent))),
-                        ),
-                )
+                s.child(compact_keycap(key, p)).child(scope)
             })
             .when(capture && shortcut.is_none(), |s| {
-                s.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.warning))
-                        .child("全局快捷键不可用"),
-                )
+                s.text_color(rgb(p.warning)).child("全局快捷键不可用")
+            })
+            .when(!capture && shortcut.is_none(), |s| {
+                s.child("打开工具").child(icon(Icon::Arrow, 14., p.muted))
             });
         let open = div()
             .id(SharedString::from(format!("home-{}", entry.id)))
@@ -665,13 +656,13 @@ impl Launcher {
             .size_full()
             .border_1()
             .border_color(rgb(p.line))
-            .rounded(px(12.))
+            .rounded(px(PANEL_RADIUS))
             .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
             .flex()
             .flex_col()
-            .px(px(16.))
-            .justify_center()
-            .gap(px(8.))
+            .px(px(18.))
+            .py(px(if compact { 10. } else { 15. }))
+            .gap(px(if compact { 4. } else { 6. }))
             .child(header)
             .child(
                 div()
@@ -681,11 +672,13 @@ impl Launcher {
                     .line_clamp(2)
                     .child(entry.description),
             )
+            .child(div().flex_1())
+            .child(hints)
             .on_click(cx.listener(move |this, _, w, cx| this.open_home_entry(entry, w, cx)));
         div().flex_1().min_w_0().child(open)
     }
 
-    pub(super) fn home_panel(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn home_panel(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let entries = self.filtered_tools();
         let count = entries.len();
@@ -703,24 +696,53 @@ impl Launcher {
             .flex()
             .flex_col()
             .gap(px(12.));
-        // Each card needs room for the icon, title, shortcut and its scope.
-        let columns = ((width - 2. * PAGE_INSET + 12.) / 340.)
+        let compact = height < 448.;
+        let columns = ((width - 2. * PAGE_INSET + 12.) / 324.)
             .floor()
             .clamp(1., 4.) as usize;
-        let mut entries = entries.into_iter();
-        while let Some(entry) = entries.next() {
+        let mut cards: Vec<_> = entries
+            .into_iter()
+            .map(|e| self.home_card(e, compact, cx))
+            .collect();
+        if !filtering
+            && count > 0
+            && count < plugins::CATALOG.len()
+            && !count.is_multiple_of(columns)
+        {
+            cards.push(
+                div().flex_1().min_w_0().child(
+                    div()
+                        .id("home-discover")
+                        .keyboard_button(p.quiet, 3)
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .rounded(px(PANEL_RADIUS))
+                        .text_color(rgb(p.muted))
+                        .aria_label("在插件市场添加工具")
+                        .child(icon(Icon::Plus, 22., p.accent))
+                        .child("添加工具")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.library_command(Command::Go(Section::Market), w, cx)
+                        })),
+                ),
+            );
+        }
+        let mut cards = cards.into_iter();
+        while let Some(card) = cards.next() {
             let mut row = div()
                 .flex()
                 .flex_none()
-                .h(px(98.))
+                .h(px(if compact { 122. } else { 146. }))
                 .gap(px(12.))
-                .child(self.home_card(entry, cx));
+                .child(card);
             for _ in 1..columns {
-                row = row.child(
-                    entries
-                        .next()
-                        .map_or_else(|| div().flex_1(), |entry| self.home_card(entry, cx)),
-                );
+                row = row.child(cards.next().unwrap_or_else(|| div().flex_1()));
             }
             list = list.child(row);
         }
@@ -790,7 +812,7 @@ impl Launcher {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("我的插件"),
+                            .child("我的工具"),
                     )
                     .child(
                         div()
@@ -863,7 +885,7 @@ impl Launcher {
                         }
                     }))
                     .px(px(13.))
-                    .rounded(px(10.))
+                    .rounded(px(CONTROL_RADIUS))
                     .border_1()
                     .border_color(rgb(if self.library.searching {
                         p.accent

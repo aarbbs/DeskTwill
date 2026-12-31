@@ -4,7 +4,7 @@ pub(in crate::ui) static CAPTURE: Plugin = Plugin {
     id: "capture",
     version: "1.0.0",
     title: "截图",
-    description: "截取窗口或选区，支持滚动长图、录屏和提取文字。",
+    description: "截取选区、滚动长图、录屏或提取文字。",
     change: None,
     icon: Icon::Capture,
     section: Section::Capture,

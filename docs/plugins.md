@@ -53,6 +53,12 @@ pub(super) static EXAMPLE: Plugin = Plugin {
 
 敏感操作用 `Consent` 声明带版本的权限范围、用途、读取当前授权的方法和保存回调。`reviewed` 只表示用户已作出选择。启动服务还要核对实际授权。扩大权限时更换范围版本并再次询问。剪贴板停用时关闭记录，重新启用后仍需用户主动开启。
 
+## Windows 文件打开入口
+
+[图片查看器](../src/ui/launcher/plugins/viewer.rs)把系统关联和解码分开处理。未来为播放器等工具增加入口时，在 [associations.rs](../src/ui/associations.rs) 中声明独立的 `Handler`，分配专用 ProgID、参数开关和扩展名列表。只把稳定支持的类型放入 `extensions`，需要额外解码器的可选格式放入 `optional`。文件选择框可显示两组格式，系统注册只写第一组。多个处理器共享当前用户的 DeskTwill 应用信息和能力表。
+
+目前启动和单实例转发只处理图片。新工具还需在[启动入口](../src/ui/mod.rs)、[实例转发](../src/ui/desktop.rs)和主窗口分发中添加对应类型并校验路径。用带中文与空格的文件名分别验证首启、已在运行和停用三种状态。停用后收到请求只显示启用提示。用户主动选择系统关联后才登记候选，再打开 [Windows 默认应用设置](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-default-apps-settings)由用户确认。系统关联可能继续指向停用的工具，不能借此重新启用插件。
+
 ## 验收和发布
 
 - 运行 `./build.ps1 -Check` 检查注册信息、快捷键、设置、全部停用的情况和状态持久化。为新模块补充业务测试。

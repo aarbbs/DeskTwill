@@ -2,9 +2,15 @@
 //! interaction from isolated desktops, including packaged launch checks.
 use anyhow::{Result, ensure};
 use std::ptr::{null, null_mut};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
+        DataExchange::COPYDATASTRUCT,
         LibraryLoader::GetModuleHandleW,
         RemoteDesktop::{
             NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
@@ -23,9 +29,10 @@ pub fn foreground_check() -> bool {
 }
 
 pub fn isolated() -> bool {
-    if cfg!(test) || foreground_check() {
-        return true;
-    }
+    cfg!(test) || foreground_check() || test_desktop().unwrap_or(true)
+}
+
+pub(super) fn test_desktop() -> Option<bool> {
     unsafe {
         let mut buf = [0u16; 256];
         let mut needed = 0;
@@ -37,9 +44,9 @@ pub fn isolated() -> bool {
             &mut needed,
         ) == 0
         {
-            return true;
+            return None;
         }
-        String::from_utf16_lossy(&buf).starts_with("DeskTwill-Test-")
+        Some(String::from_utf16_lossy(&buf).starts_with("DeskTwill-Test-"))
     }
 }
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -79,8 +86,8 @@ const EVENT: u32 = WM_APP + 0x51a;
 const REOPEN: u32 = EVENT + 2;
 const PROP: &str = "DeskTwill.Main.C038A64A";
 const SUB: usize = 0x4454;
-#[derive(Clone, Copy)]
 pub enum Action {
+    Image(PathBuf),
     HidePrivate,
     Show,
     RememberPlacement,
@@ -90,7 +97,36 @@ pub enum Action {
     Update,
     Quit,
 }
-pub fn existing(startup: bool) -> bool {
+const IMAGE_REQUEST: usize = 0x4454494d;
+
+pub(super) fn send_image(h: HWND, path: &Path) -> bool {
+    let mut data: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let packet = COPYDATASTRUCT {
+        dwData: IMAGE_REQUEST,
+        cbData: (data.len() * 2) as u32,
+        lpData: data.as_mut_ptr().cast(),
+    };
+    let mut response = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            h,
+            WM_COPYDATA,
+            0,
+            (&raw const packet) as isize,
+            SMTO_ABORTIFHUNG,
+            3000,
+            &mut response,
+        ) != 0
+            && response == 1
+    }
+}
+
+fn image_request(data: &[u16]) -> Option<PathBuf> {
+    let path = PathBuf::from(OsString::from_wide(data));
+    (path.is_absolute() && super::associations::IMAGES.accepts(&path)).then_some(path)
+}
+
+pub fn existing(startup: bool, image: Option<&Path>) -> bool {
     unsafe extern "system" fn visit(h: HWND, l: LPARAM) -> i32 {
         unsafe {
             if !GetPropW(h, wide(PROP).as_ptr()).is_null() {
@@ -106,7 +142,16 @@ pub fn existing(startup: bool) -> bool {
     unsafe {
         let mut found: HWND = null_mut();
         EnumWindows(Some(visit), (&raw mut found) as isize);
-        !found.is_null() && (startup || PostMessageW(found, REOPEN, 0, 0) != 0)
+        if found.is_null() {
+            return false;
+        }
+        if let Some(path) = image {
+            if !send_image(found, path) {
+                crate::native::error("DeskTwill 未能接收图片，请在主窗口中重新打开。");
+            }
+            return true;
+        }
+        startup || PostMessageW(found, REOPEN, 0, 0) != 0
     }
 }
 fn notify(h: HWND, action: u32) -> bool {
@@ -326,6 +371,26 @@ unsafe extern "system" fn proc(
         // SetWindowSubclass and Drop run on this same thread. Do not hold the
         // reference across TrackPopupMenu, which may process nested messages.
         let hook = &*(data as *const Hook);
+        if msg == WM_COPYDATA && lp != 0 {
+            // Windows owns this buffer only during the synchronous callback.
+            let packet = &*(lp as *const COPYDATASTRUCT);
+            if packet.dwData == IMAGE_REQUEST {
+                if packet.lpData.is_null()
+                    || !packet.lpData.cast::<u16>().is_aligned()
+                    || !(2..=65534).contains(&packet.cbData)
+                    || !packet.cbData.is_multiple_of(2)
+                {
+                    return 0;
+                }
+                let units = std::slice::from_raw_parts(
+                    packet.lpData.cast::<u16>(),
+                    packet.cbData as usize / 2,
+                );
+                return image_request(units)
+                    .is_some_and(|path| hook.tx.try_send(Action::Image(path)).is_ok())
+                    as isize;
+            }
+        }
         if msg == WM_WTSSESSION_CHANGE
             || msg == WM_POWERBROADCAST
                 && matches!(

@@ -1008,6 +1008,9 @@ impl Launcher {
             self.prompt = Some(Prompt::Confirm);
         }
         if previous != self.library.section {
+            if previous == Section::Viewer {
+                self.viewer.clear(cx);
+            }
             self.library.return_to = Section::Home;
         }
         if !failed && matches!(cmd, Command::Go(Section::Market)) {

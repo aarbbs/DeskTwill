@@ -1,6 +1,6 @@
 # By default verify the packaged launcher. MCP modes only use synthetic input
 # and their own instrumented test process on a fresh, verified desktop.
-param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio, [switch]$Foreground, [switch]$Background)
+param([string]$TestDesktop, [switch]$Mcp, [switch]$McpStdio, [switch]$Foreground, [switch]$Background, [switch]$SideBySide)
 
 $ErrorActionPreference = 'Stop'
 if (-not ('DeskTwillTestDesktop' -as [type])) {
@@ -14,7 +14,7 @@ if ($Foreground) {
     }
     [DeskTwillTestDesktop]::VerifyForeground()
 } elseif (-not $TestDesktop) {
-    $mode = if ($Mcp) { '-Mcp' } elseif ($McpStdio) { '-McpStdio' } else { '' }
+    $mode = if ($Mcp) { '-Mcp' } elseif ($McpStdio) { '-McpStdio' } elseif ($SideBySide) { '-SideBySide' } else { '' }
     [DeskTwillTestDesktop]::Run((Get-Command powershell.exe).Source, $PSCommandPath, $mode)
     return
 } else {
@@ -96,12 +96,13 @@ if ($McpStdio) {
     & .\mcp\serve.ps1 -TestDesktop $TestDesktop
     return
 }
-$exe=(Resolve-Path 'dist\DeskTwill.exe').Path
+$package = if ($SideBySide) { 'dist\side-by-side\DeskTwill.exe' } else { 'dist\DeskTwill.exe' }
+$exe=(Resolve-Path -LiteralPath $package).Path
 $info=Get-Item -LiteralPath $exe
 $info.VersionInfo.FileVersion
 $info.Length
 $hash=(Get-FileHash -LiteralPath $exe).Hash
-if ($info.VersionInfo.FileVersion -ne '0.8.0'){throw 'unexpected version'}
+if ($info.VersionInfo.FileVersion -ne '0.9.0'){throw 'unexpected version'}
 if ($info.VersionInfo.ProductName -cne 'DeskTwill' -or $info.VersionInfo.FileDescription -cne 'DeskTwill') {
     throw 'unexpected product name or file description'
 }

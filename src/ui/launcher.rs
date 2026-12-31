@@ -30,14 +30,15 @@ use prompts::Prompt;
 use settings::Settings;
 use std::time::Duration;
 
-const PANEL_RADIUS: f32 = 12.;
+const PANEL_RADIUS: f32 = 10.;
 const PAGE_INSET: f32 = 20.;
 const EDGE: f32 = 16.;
 const STATUS_HEIGHT: f32 = 32.;
 const COMPACT: f32 = 32.;
 const REGULAR: f32 = 36.;
-const CONTROL_RADIUS: f32 = 8.;
+const CONTROL_RADIUS: f32 = 6.;
 const RAIL_WIDTH: f32 = 80.;
+const EXPANDED_RAIL: f32 = 184.;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Section {
@@ -47,6 +48,7 @@ enum Section {
     History,
     Market,
     Capture,
+    Viewer,
 }
 impl Section {
     fn is_library(self) -> bool {
@@ -59,7 +61,7 @@ pub(super) struct Launcher {
     tray: desktop::Tray,
     settings: Settings,
     prompt: Option<Prompt>,
-    prompt_focus: [FocusHandle; 8],
+    prompt_focus: [FocusHandle; 9],
     welcome_visible: bool,
     deferred_prompt: Option<Prompt>,
     prompt_error: Option<String>,
@@ -78,6 +80,8 @@ pub(super) struct Launcher {
     guide: bool,
     library: Library,
     market: market::Market,
+    viewer: plugins::Viewer,
+    incoming_image: Option<std::path::PathBuf>,
     clear_message: Option<Task<()>>,
 }
 
@@ -130,6 +134,14 @@ impl Launcher {
                             app.remember_placement(w, cx);
                             return;
                         }
+                        if let desktop::Action::Image(path) = cmd {
+                            app.queue_image(path, cx);
+                            if !app.busy {
+                                app.tray.restore(w);
+                                app.reveal_welcome(w, cx);
+                            }
+                            return;
+                        }
                         if app.busy {
                             return;
                         }
@@ -176,6 +188,7 @@ impl Launcher {
         let login = desktop::login();
         let prompt =
             (!prefs.onboarded || plugins::pending(&prefs).is_some()).then(|| Prompt::Welcome {
+                viewer: false,
                 login,
                 record: plugins::pending(&prefs).is_some_and(|p| (p.current)(&library)),
                 limit: library.limit(),
@@ -205,12 +218,14 @@ impl Launcher {
             guide: false,
             library,
             market: market::Market::default(),
+            viewer: Default::default(),
+            incoming_image: None,
             clear_message: None,
         }
     }
 
     fn remember_placement(&self, w: &Window, cx: &Context<Self>) {
-        if desktop::foreground_check() {
+        if desktop::foreground_check() || w.is_fullscreen() {
             return;
         }
         let Some(maximized) = self.tray.maximized_if_visible() else {
@@ -391,7 +406,7 @@ impl Launcher {
                     .gap(px(6.))
                     .items_center()
                     .child(icon(Icon::Grid, 14., p.muted))
-                    .child(format!("插件  {enabled} / {total} 已启用")),
+                    .child(format!("已启用 {enabled} / {total} 个工具")),
             )
             .when(clips, |s| {
                 s.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.line))).child(
@@ -462,7 +477,7 @@ impl Launcher {
                     .h_full()
                     .flex_1()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(brand(30.))
+                    .child(brand(32.))
                     .child(
                         div()
                             .font_family("Segoe UI")
@@ -699,7 +714,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(icon(glyph, 24., p.muted))
+                            .child(icon(glyph, 24., p.accent))
                             .child(compact_keycap(&key, p)),
                     )
                     .child(
@@ -823,17 +838,18 @@ impl Launcher {
 }
 
 fn brand(size: f32) -> Div {
+    use std::sync::{Arc, OnceLock};
+    static LOGO: OnceLock<Arc<gpui::Image>> = OnceLock::new();
+    let logo = LOGO.get_or_init(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            include_bytes!("../../assets/mark.svg").to_vec(),
+        ))
+    });
     div()
         .flex_none()
         .size(px(size))
-        .rounded(px(size / 4.))
-        .bg(rgb(0x4b46ce))
-        .child(
-            svg()
-                .data(include_bytes!("../../assets/mark.svg"))
-                .size(px(size))
-                .text_color(rgb(0xffffff)),
-        )
+        .child(gpui::img(logo.clone()).size_full())
 }
 
 fn back_button(id: &'static str, label: &'static str, p: &Palette) -> gpui::Stateful<Div> {
@@ -975,7 +991,7 @@ fn shortcut_guide(p: &Palette) -> Div {
 }
 
 impl Launcher {
-    fn rail(&self, height: f32, cx: &Context<Self>) -> Div {
+    fn rail(&self, height: f32, width: f32, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let shortcuts = self
             .entries()
@@ -984,12 +1000,21 @@ impl Launcher {
             .take(navigation::SLOTS)
             .collect::<Vec<_>>();
 
+        let wide = width == EXPANDED_RAIL;
         let count = (shortcuts.len() + 3) as f32;
-        let row_height = ((height - 20.) / count - 4.).floor().clamp(28., 60.);
-        let show_icons = row_height >= 44.;
+        let row_height = ((height - 20.) / count - 4.)
+            .floor()
+            .clamp(28., if wide { 42. } else { 60. });
+        let show_icons = wide || row_height >= 44.;
         let overflow = !shortcuts.iter().any(|e| e.section == self.library.section);
         let item = |id: &str, title: &str, glyph, selected, slot: usize| {
-            let fg = if selected { p.accent } else { p.muted };
+            let fg = if selected {
+                p.accent
+            } else if wide {
+                p.quiet.fg
+            } else {
+                p.muted
+            };
             let tint = rgb(if selected { p.accent } else { p.text });
             div()
                 .id(gpui::SharedString::from(id.to_owned()))
@@ -999,26 +1024,32 @@ impl Launcher {
                 .aria_selected(selected)
                 .flex()
                 .flex_none()
-                .flex_col()
+                .when_else(
+                    wide,
+                    |s| s.px(px(13.)).gap(px(12.)),
+                    |s| s.flex_col().justify_center().gap(px(4.)),
+                )
                 .w_full()
                 .h(px(row_height))
                 .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .rounded(px(10.))
+                .rounded(px(7.))
                 .border_1()
                 .border_color(rgba(0))
-                .when(selected, |s| s.bg(tint.opacity(0.09)))
+                .when(selected, |s| {
+                    s.bg(tint.opacity(0.11)).font_weight(FontWeight::SEMIBOLD)
+                })
                 .hover(|s| s.bg(tint.opacity(if selected { 0.1 } else { 0.05 })))
                 .active(|s| s.bg(tint.opacity(if selected { 0.14 } else { 0.09 })))
                 .focus_visible(|s| s.border_color(rgb(p.accent)))
                 .when(show_icons, |s| s.child(icon(glyph, 20., fg)))
                 .child(
                     div()
-                        .w(px(60.))
+                        .when_else(
+                            wide,
+                            |s| s.flex_1().min_w_0().text_size(px(14.)),
+                            |s| s.w(px(60.)).text_center().text_size(px(12.)),
+                        )
                         .truncate()
-                        .text_center()
-                        .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(rgb(fg))
                         .child(clipped_text("rail-title", title.to_owned())),
@@ -1042,15 +1073,27 @@ impl Launcher {
             .flex()
             .flex_col()
             .items_center()
-            .w(px(RAIL_WIDTH))
-            .px(px(8.))
+            .w(px(width))
+            .px(px(if wide { 12. } else { 8. }))
             .gap(px(4.))
             .py(px(10.))
             .flex_none()
             .bg(rgb(p.rail))
             .border_r_1()
             .border_color(rgb(p.line))
-            .child(nav("首页", Icon::Home, Section::Home, 0));
+            .child(nav("首页", Icon::Home, Section::Home, 0))
+            .when(wide && !shortcuts.is_empty() && height >= 380., |s| {
+                s.child(
+                    div()
+                        .w_full()
+                        .pl(px(14.))
+                        .pt(px(18.))
+                        .pb(px(5.))
+                        .text_size(px(12.))
+                        .text_color(rgb(p.muted))
+                        .child("常用工具"),
+                )
+            });
         for (i, entry) in shortcuts.into_iter().enumerate() {
             let selected = !self.settings.is_main() && self.library.section == entry.section;
             let label = if entry.id == plugins::CLIPS.id {
@@ -1100,6 +1143,12 @@ impl Launcher {
 }
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.dispatch_image(window, cx);
+        #[cfg(test)]
+        super::smoke::VIEWER_WIDTH.store(
+            self.viewer.picture_width(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         self.library.privacy_check(
             self.prompt.is_some()
                 || self.settings.visible
@@ -1172,6 +1221,7 @@ impl Render for Launcher {
                         _ if this.library.section == Section::Market => {
                             ".local/previews/market.png"
                         }
+                        _ if this.library.section == Section::Viewer => this.viewer.preview_path(),
                         _ if this.library.section == Section::Notes => ".local/previews/notes.png",
                         _ if this.library.section == Section::History => {
                             ".local/previews/history.png"
@@ -1232,6 +1282,9 @@ impl Render for Launcher {
                         return;
                     }
                 }
+                if this.library.section == Section::Viewer && this.viewer_key(e, w, cx) {
+                    return;
+                }
                 if this.library.section != Section::Capture {
                     this.library_key(e, w, cx);
                     return;
@@ -1264,9 +1317,26 @@ impl Render for Launcher {
             }));
         // Keep window controls and navigation reachable. Only the active page
         // needs overflow when the work area is smaller than its usable layout.
+        let fullscreen = window.is_fullscreen()
+            && !self.settings.visible
+            && self.library.section == Section::Viewer;
+        if window.is_fullscreen() && !fullscreen {
+            window.toggle_fullscreen();
+        }
+        self.viewer.fullscreen = fullscreen;
         let header = if viewport.height < px(550.) { 48. } else { 60. };
-        let available_width = f32::from(viewport.width) - RAIL_WIDTH;
-        let available_height = f32::from(viewport.height) - header - STATUS_HEIGHT;
+        let rail_width = if viewport.width >= px(940.) {
+            EXPANDED_RAIL
+        } else {
+            RAIL_WIDTH
+        };
+        let available_width = f32::from(viewport.width) - if fullscreen { 0. } else { rail_width };
+        let available_height = f32::from(viewport.height)
+            - if fullscreen {
+                0.
+            } else {
+                header + STATUS_HEIGHT
+            };
         let home = !self.settings.visible && self.library.section == Section::Home;
         let capture = !self.settings.visible && self.library.section == Section::Capture;
         let width = available_width.max(if home {
@@ -1283,19 +1353,27 @@ impl Render for Launcher {
         } else {
             320.
         });
-        let root = root.relative().child(self.header(window, header, cx));
+        let root = root
+            .relative()
+            .when(!fullscreen, |s| s.child(self.header(window, header, cx)));
         let page = if self.settings.visible {
             self.tick_sidebar(window, cx);
             let proxy = self.settings.settings_input(&self.focus, cx);
             self.settings.panel(self, proxy, cx)
         } else if home {
-            self.home_panel(width, cx)
+            self.home_panel(width, height, cx)
         } else if self.library.section == Section::Market {
             self.market_panel(cx)
         } else {
+            self.viewer.scale_factor = window.scale_factor();
             let plugin =
                 plugins::for_section(self.library.section).expect("registered plugin page");
-            (plugin.render)(self, plugin, gpui::size(px(width), px(height)), cx)
+            let panel = (plugin.render)(self, plugin, gpui::size(px(width), px(height)), cx);
+            #[cfg(all(test, feature = "visual-tests"))]
+            if self.library.section == Section::Viewer {
+                self.viewer.bench_frame(window);
+            }
+            panel
         };
         let scroll = &self.library.workspace_scroll;
         let workspace = div()
@@ -1324,9 +1402,13 @@ impl Render for Launcher {
             .flex()
             .flex_1()
             .min_h_0()
-            .child(self.rail(available_height, cx))
+            .when(!fullscreen, |s| {
+                s.child(self.rail(available_height, rail_width, cx))
+            })
             .child(workspace);
-        let root = root.child(shell).child(self.status_bar(cx));
+        let root = root
+            .child(shell)
+            .when(!fullscreen, |s| s.child(self.status_bar(cx)));
         if let Some(prompt) = self.prompt {
             let backdrop = div().absolute().top_0().left_0().size_full().occlude();
             #[cfg(test)]
@@ -1342,7 +1424,7 @@ impl Render for Launcher {
                     .flex()
                     .id("dialog-viewport")
                     .overflow_scroll()
-                    .bg(rgba(0x10152e66))
+                    .bg(rgba(0x09182070))
                     .child(self.prompt_view(prompt, cx).flex_none().m_auto()),
             )
         } else {

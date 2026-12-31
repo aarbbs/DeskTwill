@@ -7,6 +7,8 @@ use settings::Page;
 mod capture;
 mod clipboard;
 mod notes;
+mod viewer;
+pub(super) use viewer::{VIEWER, Viewer};
 
 pub(in crate::ui) use capture::CAPTURE;
 pub(super) use clipboard::{CLIPS, HISTORY};
@@ -48,7 +50,12 @@ pub(in crate::ui) struct Plugin {
 }
 impl Plugin {
     pub(super) fn colors(&self, p: &Palette) -> (u32, u32) {
-        (p.muted, p.base)
+        match self.section {
+            Section::Notes => (p.warning, p.warning_bg),
+            Section::History => p.indigo,
+            Section::Viewer => p.blue,
+            _ => (p.success, p.success_bg),
+        }
     }
 
     pub(super) fn remember(&self, db: &crate::store::Store) -> Result<()> {
@@ -64,7 +71,7 @@ impl Plugin {
 }
 
 // Catalog order drives the local market. Defaults apply only to fresh profiles.
-pub(super) const CATALOG: &[&Plugin] = &[&CAPTURE, &NOTES, &CLIPS];
+pub(super) const CATALOG: &[&Plugin] = &[&CAPTURE, &NOTES, &CLIPS, &VIEWER];
 
 pub(super) fn for_section(section: Section) -> Option<&'static Plugin> {
     CATALOG.iter().copied().find(|p| p.section == section)

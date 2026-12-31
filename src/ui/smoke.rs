@@ -20,10 +20,15 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[cfg(feature = "visual-tests")]
+pub(super) mod viewer_benchmark;
+mod viewer_dialog;
+
 static OBSERVED: AtomicU32 = AtomicU32::new(0);
 pub(super) fn observed(bit: u32) {
     OBSERVED.fetch_or(bit, Ordering::SeqCst);
 }
+pub(super) static VIEWER_WIDTH: AtomicU32 = AtomicU32::new(0);
 static WELCOME_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub(super) fn welcome_frame(visible: bool) {
     WELCOME_FRAMES.fetch_or(if visible { 2 } else { 1 }, Ordering::SeqCst);
@@ -292,6 +297,19 @@ fn wait(title: &str) -> HWND {
         pause(30);
     }
 }
+fn wait_picture(width: u32) {
+    for _ in 0..100 {
+        if VIEWER_WIDTH.load(Ordering::SeqCst) == width {
+            return;
+        }
+        pause(40);
+    }
+    panic!(
+        "Expected image {width}px, got {}px",
+        VIEWER_WIDTH.load(Ordering::SeqCst)
+    );
+}
+
 fn key(h: HWND, vk: u16) {
     unsafe {
         assert_ne!(PostMessageW(h, WM_KEYDOWN, vk as usize, 1), 0);
@@ -536,14 +554,14 @@ fn exercise_library(h: HWND, dpi: i32, dir: &std::path::Path) {
         .unwrap()
         .expect("history re-enabled after confirmation");
     tap(36, 444);
-    tap(812, 387); // Disable the history plugin while recording.
+    tap(812, 334); // Disable the history plugin while recording.
     assert!(!options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
     assert!(!db.record(generation, Clip::Text("late".into())).unwrap());
-    tap(812, 387);
+    tap(812, 334);
     assert!(options::Options::load(&db).unwrap().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
-    tap(747, 387);
+    tap(747, 334);
     assert_eq!(db.index(Filter::All, "").unwrap().len(), 3);
     tap(802, 94);
     preview();
@@ -714,8 +732,8 @@ fn exercise(theme_path: &std::path::Path) {
         !theme_path.exists(),
         "welcome must block background controls"
     );
-    press(520, 362);
-    press(591, 421);
+    press(520, 330);
+    press(591, 454);
     pause(130);
     let db = crate::store::Store::open(theme_path.parent().unwrap()).unwrap();
     let prefs = || options::Options::load(&db).unwrap();
@@ -757,11 +775,11 @@ fn exercise(theme_path: &std::path::Path) {
             press(36, 95);
             press(596, 92); // Home announcements lead to the market list.
             assert!(prefs().plugin_seen.is_empty());
-            press(672, 387); // Open the clipboard release notes on the third row.
+            press(672, 334); // Open the clipboard release notes on the third row.
             preview();
             assert_eq!(prefs().plugin_seen.len(), 1);
             assert!(prefs().plugin_seen.contains_key("clipboard"));
-            assert_eq!(prefs().plugins.len(), 3);
+            assert_eq!(prefs().plugins.len(), 4);
             assert!(db.recording().unwrap().is_none());
             key(h, VK_ESCAPE);
             pause(180);
@@ -770,8 +788,46 @@ fn exercise(theme_path: &std::path::Path) {
             pause(180);
             press(36, 95);
             assert!(prefs().sidebar_order.is_empty());
-            assert!(prefs().plugins.values().all(|enabled| *enabled));
+            assert!(!prefs().plugins["viewer"]);
+            assert_eq!(prefs().plugins.values().filter(|&&on| on).count(), 3);
             println!("Fresh profile has only the three enabled built-in tools");
+            press(36, 444);
+            press(812, 420);
+            assert!(prefs().plugins["viewer"]);
+            press(747, 420);
+            preview();
+            viewer_dialog::exercise(h, dpi);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("01 远山.svg");
+            std::fs::write(&path, include_bytes!("sample/landscape.svg")).unwrap();
+            std::fs::write(
+                dir.path().join("02 图标.svg"),
+                include_bytes!("../../assets/mark.svg"),
+            )
+            .unwrap();
+            assert!(desktop::send_image(h, &path));
+            wait_picture(1200);
+            preview();
+            key(h, VK_RIGHT);
+            wait_picture(128);
+            key(h, VK_LEFT);
+            wait_picture(1200);
+            key(h, VK_R);
+            wait_picture(600);
+            key(h, VK_1);
+            pause(100);
+            key(h, VK_0);
+            pause(100);
+            key(h, VK_ESCAPE);
+            pause(160);
+            press(812, 420);
+            assert!(!prefs().plugins["viewer"]);
+            assert!(desktop::send_image(h, &path));
+            pause(180);
+            assert!(!prefs().plugins["viewer"]);
+            wait_picture(0);
+            press(36, 95);
+            println!("Viewer opens Unicode names, navigates and stays off after a shell request");
         }
     }
     press(36, 507);
@@ -979,18 +1035,18 @@ fn exercise(theme_path: &std::path::Path) {
     let notes = || db.index(crate::store::Filter::Notes, "").unwrap().len();
     let count = notes();
     assert!(count > 0);
-    press(812, 278); // Turn off notes while preserving the stored content.
+    press(812, 248); // Turn off notes while preserving the stored content.
     assert!(!prefs().plugins["notes"]);
     assert_eq!(notes(), count);
-    press(812, 278);
+    press(812, 248);
     assert!(prefs().plugins["notes"]);
     assert_eq!(notes(), count);
     let history = db.plugin_history("clipboard").unwrap();
     assert_eq!(history.len(), 1);
-    press(812, 387);
+    press(812, 334);
     assert!(!prefs().plugins["clipboard"]);
     assert_eq!(db.plugin_history("clipboard").unwrap(), history);
-    press(812, 387);
+    press(812, 334);
     assert!(prefs().plugins["clipboard"]);
     assert!(db.recording().unwrap().is_none());
     assert_eq!(db.plugin_history("clipboard").unwrap(), history);
@@ -1717,6 +1773,7 @@ fn gpui_synthetic_desktop() {
     let driver = thread::spawn(move || {
         let result = std::panic::catch_unwind(|| exercise(&path));
         for title in [
+            "打开图片",
             "保存录屏",
             "DeskTwill · 采集中",
             "另存截图",
@@ -1727,6 +1784,9 @@ fn gpui_synthetic_desktop() {
             if !h.is_null() {
                 unsafe {
                     PostMessageW(h, WM_CLOSE, 0, 0);
+                    if title == "打开图片" {
+                        pause(300);
+                    }
                     if title == "DeskTwill" {
                         pause(250);
                         if result.is_ok() {

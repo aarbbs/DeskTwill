@@ -2,7 +2,7 @@
 //! path in a fresh directory for every command, including review and export.
 use super::*;
 
-pub(super) fn unpack(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn unpack(dir: &Path) -> Result<PathBuf> {
     let exe = dir.join("ffmpeg.exe");
     for (path, compressed) in [
         (

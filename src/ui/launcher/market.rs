@@ -44,6 +44,9 @@ enum Action {
 }
 
 impl Launcher {
+    pub(super) fn viewer_disabled(&mut self) {
+        self.market.error = Some("图片查看器已停用。请先启用插件，再重新打开图片。");
+    }
     pub(super) fn enter_market(&mut self) {
         self.market.scroll.set_offset(Default::default());
         self.market.history = None;
@@ -294,10 +297,14 @@ mod tests {
         let mut prefs = Options::default();
         let market = Market::default();
         prefs.plugins.remove(plugins::CLIPS.id);
-        assert_eq!(market.news(&prefs).as_deref(), Some("1 项插件动态"));
+        assert_eq!(market.news(&prefs).as_deref(), Some("2 项插件动态"));
         prefs
             .plugin_seen
             .insert("clipboard".into(), plugins::CLIPS.version.into());
+        assert_eq!(market.news(&prefs).as_deref(), Some("1 项插件动态"));
+        prefs
+            .plugin_seen
+            .insert(plugins::VIEWER.id.into(), plugins::VIEWER.version.into());
         assert!(market.news(&prefs).is_none());
         assert!(!plugins::CLIPS.enabled(&prefs));
     }

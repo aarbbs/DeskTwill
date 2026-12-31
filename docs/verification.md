@@ -1,4 +1,35 @@
-# DeskTwill 0.8.0 验证记录
+# DeskTwill 验证记录
+
+## 0.9.0 图片查看器原生文件窗口
+
+2026-12-31。Windows 两次崩溃转储都在 `DeskTwill.exe+0xf97d15` 终止，异常码 `0xc0000409`。使用同一构建的本机符号核对，出错线程的栈上同时出现了 `viewer_action`、`Handler::pick`、系统文件框、GPUI 的 `AppCell::borrow_mut` 和 `panic_cannot_unwind`。同步文件框处理主窗口消息时，点击回调仍占用 GPUI 状态。修复后文件框在一次性 STA 线程运行，主窗口异步接收结果。保留图片格式筛选、取消和不写入最近使用记录的选项。
+
+- `scripts/check-toolchains.ps1` 与 `build.ps1 -Check -SideBySide` 通过，177 项常规测试通过，20 项忽略未计入。
+- `build.ps1 -Smoke -SideBySide` 增加真实文件窗口回归。在隔离桌面从空查看器点击“打开图片”，验证主窗口与系统文件框分属不同线程，进入 `docs` 和 `docs\screenshots`，用文件名打开 `viewer.png` 并等待查看器显示。第二次取消保留原图，第三次在文件框打开时投递 `assets\mark.svg`，验证关闭后显示新图。仅向同一测试进程的窗口发送消息。
+- 测试开发中，旧的目录查询接口返回空，依赖初始目录的写法也曾未打开目标图。现显式跳转并核对地址栏。一次快捷键设置断言失败，保持断言后两轮通过。隔离桌面扩展通过 14 项后，Windows 占用原测试程序，重新链接报 LNK1104。改用进程级 `CARGO_INCREMENTAL=1` 重跑，最终 177 项常规、14 项隔离桌面扩展和 1 项左上角无激活取帧通过，无 `SKIPPED`。切回常规发布配置重新打包，摘要与初次修复构建一致。
+- `scripts/check-launch.ps1 -SideBySide` 通过主屏左上角无激活启动检查。`-SideBySide -Background` 在隔离桌面启动四次，均正常退出，剪贴板序号未变。修复版 `dist\side-by-side\DeskTwill.exe` 为 63605248 字节，SHA-256 为 `22F7135095E1EC92C79FCC7182819DFBC376CCC6C88FB02BB76E4D1AC4D4E043`。
+
+## 0.9.0 图片查看器 1.1.0 大图重构
+
+2026-12-31，使用 `scripts/check-toolchains.ps1` 核对 Rust 1.101.0、GPUI 0.3.0、image 0.25.10、png 0.18.1、resvg 0.51.0、FFmpeg 9.1 和两个工作区的依赖。主程序保持 0.9.0 本地开发版。
+
+- `build.ps1 -Check -SideBySide` 通过 177 项，常规阶段忽略的 20 项未计入。新增用例覆盖图片方向和旋转、透明 PNG、重复行、跨条带和图块的原像素、奇数边界、原生解码、限制、取消、缩放锚点、分辨率选择和视口范围。
+- `build.ps1 -Previews -SideBySide` 最终通过 15 项隔离桌面扩展，另通过 1 项左上角无激活取帧，标注 PNG 的内部 RGB 差异为 0。首轮扩展测试在剪贴板授权检查处未读到预期状态，原断言未改，重跑通过。开发中有一次大图测试等待界面超时，增加分阶段记录后未在最终三轮复现。上述失败尝试均未计入通过数。最终检查无 `SKIPPED`。
+- [真实大图测试](performance.md#大图实测)在主程序改动前先对整图实现测量。新版三轮均成功打开全部样本。外部脚本独立核对海报 1:1 显示区域内含拼接边缘的 651040 个像素，RGB 摘要为 `56C04CA5C6B8473E760C87B1E062EB43EEC39EFD1607658406D5320A168FC49A`。
+- `scripts/check-launch.ps1` 的 `-SideBySide`、`-SideBySide -Background`、`-Mcp` 均通过。成品在 (8, 8) 无激活启动，另在隔离桌面进行四次启动与窗口恢复。最终构建 `dist\side-by-side\DeskTwill.exe` 为 63514624 字节，SHA-256 为 `E90E324BA17BBF24B8C246F6A6778FD9D1788DD791A1009DF5DE5EC0A8D568E3`。
+
+## 0.9.0 图片查看器 1.0.0 与界面
+
+2026-12-31，Windows x64 本地开发版。使用 `scripts/check-toolchains.ps1` 核对工具链、两套工作区的图片库版本和 FFmpeg 摘要。同机基准见[性能报告](performance.md)。
+
+- 常规检查 170 项通过。单测用本机生成的图片覆盖常见光栅、透明通道、ICO、SVG、AVIF、JPEG 2000、GIF、APNG、动态 WebP、帧延时、旋转及部分超限与损坏文件。Windows 图像解码接口使用 PNG 验证。
+- `build.ps1 -Previews -SideBySide` 的隔离桌面扩展 15 项通过。覆盖宽窄布局、深浅主题、欢迎页默认关闭、插件市场启停、带中文及空格路径的单实例传递、同目录切换、旋转、停用后不重新启用等。预览与标注 PNG 内部 RGB 差异为 0。自绘色卡在主屏工作区 (8, 8) 无激活取帧，1 项通过。
+- 首轮检查中，自动裁剪用例覆盖了先前的标注预览。测试现只用带标注的画面生成比较样本，保留逐像素一致断言。上一次测试二进制被占用时，使用进程级 `CARGO_INCREMENTAL=1` 在独立构建产物上重跑预览。
+- 旧的 `dist\DeskTwill.exe` 被占用，保留原文件。最终通过 `build.ps1 -Check -SideBySide` 生成的 `dist\side-by-side\DeskTwill.exe` 为 0.9.0，63296000 字节，SHA-256 为 `12E87D48213D8A692CBFD53DDDE0A7966FA6D3FC0F50EAA17D071064A066FCA8`。成品在主屏工作区 (8, 8) 无激活启动。隔离桌面另验证四次启动与窗口恢复，均响应正常、退出码为 0，剪贴板序号未变。
+- `scripts/check-launch.ps1 -Mcp` 通过。覆盖插件市场查看器开关和入口、侧栏排序与悬停、导航返回、设置、截图及标注操作。最终常规、扩展、前台取帧、成品和 MCP 检查均未报告 `SKIPPED`。常规测试中标记为忽略的 20 项没有计入 170 项。
+- 默认应用测试只验证注册内容、带引号的命令和单实例消息。测试环境禁止实际登记文件关联或修改用户默认应用。没有逐一测试所有手机照片、相机 RAW 及系统解码器组合。
+
+## 0.8.0 验证记录
 
 ## 本地 Rust 插件
 

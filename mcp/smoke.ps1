@@ -153,6 +153,10 @@ try {
     if (-not $log.'history-back' -or $log.'market-update' -or -not $log.'open-clipboard' -or $log.'open-notes') { throw 'Unexpected plugin history' }
     Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'home-plugin-news' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'history-viewer' } | Out-Null
+    Invoke-DeskTwillTool 'keyboard' @{ keystroke = 'escape' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = '首页' } | Out-Null
     if ((Invoke-DeskTwillTool 'get_ui_tree').nodes.'home-plugin-news') { throw 'Read announcement remains visible' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'home-market' } | Out-Null
     $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
@@ -162,6 +166,15 @@ try {
     foreach ($id in 'capture','notes','clipboard') {
         if (-not $market."toggle-$id" -or -not $market."open-$id") { throw "Missing catalog controls for $id" }
     }
+    if (-not $market.'toggle-viewer' -or $market.'open-viewer') { throw 'Viewer should start off' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-viewer' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'open-viewer' } | Out-Null
+    $viewer = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if (-not $viewer.'viewer-open' -or -not $viewer.'viewer-defaults' -or -not $viewer.'图片查看器') { throw 'Missing viewer controls' }
+    Invoke-DeskTwillTool 'click_element' @{ id = 'plugin-back' } | Out-Null
+    Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-viewer' } | Out-Null
+    $market = (Invoke-DeskTwillTool 'get_ui_tree').nodes
+    if ($market.'图片查看器' -or $market.'open-viewer') { throw 'Disabled viewer is still reachable' }
     Test-DeskTwillHover 'detail-capture' $market.'detail-capture'.bounds $false
     if ($market.capture -or $market.'工具' -or -not $market.'首页' -or -not $market.'open-notes') { throw 'Unexpected plugin catalog' }
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-notes' } | Out-Null
@@ -194,7 +207,12 @@ try {
     Invoke-DeskTwillTool 'click_element' @{ id = 'toggle-clipboard' } | Out-Null
     Invoke-DeskTwillTool 'click_element' @{ id = 'open-clipboard' } | Out-Null
     $clipPage = (Invoke-DeskTwillTool 'get_ui_tree').nodes
-    if ($clipPage.'plugin-back'.bounds.x -gt 170 -or $clipPage.'plugin-settings'.bounds.x -lt 560) {throw 'Plugin navigation and actions not on opposite sides'}
+    $rail = $clipPage.'首页'.bounds
+    $inset = $clipPage.'plugin-back'.bounds.x - ($rail.x + $rail.width)
+    if (-not $rail -or $inset -lt 0 -or $inset -gt 48 -or
+        $clipPage.'plugin-settings'.bounds.x - $clipPage.'plugin-back'.bounds.x -lt 420) {
+        throw 'Plugin navigation and actions not on opposite sides'
+    }
     Invoke-DeskTwillTool 'click_element' @{ id = 'plugin-settings' } | Out-Null
     $privacy = (Invoke-DeskTwillTool 'get_ui_tree').nodes
     if (-not $privacy.'记录剪贴板历史' -or -not $privacy.'清空历史' -or $privacy.'截图与录屏' -or $privacy.'常规') { throw 'Clipboard preferences must be local to the plugin' }

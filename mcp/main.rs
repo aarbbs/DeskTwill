@@ -20,6 +20,7 @@ mod shared {
     pub(crate) mod selection;
     pub(crate) mod store;
     pub(crate) mod video;
+    pub(crate) mod viewer;
 }
 use shared::*;
 
